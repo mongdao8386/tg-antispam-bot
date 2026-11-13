@@ -207,6 +207,13 @@ class Config:
     concurrent_updates: int = 16
 
 
+    # --- Acc seeding tự vào nhóm (xem thamgia.py). Lấy ở my.telegram.org →
+    # API development tools. Trống = chỉ có cách "tự vào" (bấm link). ---
+    api_id: int = 0
+    api_hash: str = ""
+    # Nghỉ bấy nhiêu giây giữa hai lần vào nhóm. Vào dồn dập là bị khoá tạm.
+    tham_gia_gian_cach: int = 20
+
     # Khoá bàn phím khi chạy trên máy cá nhân (bỏ trống = không hỏi).
     start_password: str = ""
     stop_key: str = "F"
@@ -297,6 +304,9 @@ class Config:
             proxy_url=(os.getenv("PROXY_URL") or "").strip(),
             force_ipv4=_bool("FORCE_IPV4", True),
             concurrent_updates=max(1, _int("CONCURRENT_UPDATES", 16)),
+            api_id=_int("API_ID", 0),
+            api_hash=(os.getenv("API_HASH") or "").strip(),
+            tham_gia_gian_cach=max(5, _int("THAM_GIA_GIAN_CACH", 20)),
             start_password=(os.getenv("START_PASSWORD") or "").strip(),
             stop_key=((os.getenv("STOP_KEY") or "F").strip() or "F")[:1].upper(),
             db_path=Path((os.getenv("DB_PATH") or "antispam.db").strip()),

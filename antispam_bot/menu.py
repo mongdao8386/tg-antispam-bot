@@ -85,10 +85,11 @@ def man_chinh(tt: TomTat, la_owner: bool) -> tuple[str, InlineKeyboardMarkup]:
         else [_nut("🧪 Chế độ thử (không ban)", "act:report")]
     )
     ban_phim = [
-        [_nut("👥 Acc seeding", "seed"), _nut("🚫 Từ cấm", "tucam")],
-        [_nut("🔗 Link & @", "link"), _nut("⚙️ Công tắc", "ct")],
-        [_nut("📡 Chiến dịch", "cd"), _nut("🧠 Đã học", "hoc")],
-        [_nut("📋 Ban gần đây", "ban"), _nut("↩️ Gỡ ban vừa rồi", "undo")],
+        [_nut("👥 Acc seeding", "seed"), _nut("🏘 Nhóm tham gia", "nhom")],
+        [_nut("🚫 Từ cấm", "tucam"), _nut("🔗 Link & @", "link")],
+        [_nut("⚙️ Công tắc", "ct"), _nut("📡 Chiến dịch", "cd")],
+        [_nut("🧠 Đã học", "hoc"), _nut("📋 Ban gần đây", "ban")],
+        [_nut("↩️ Gỡ ban vừa rồi", "undo")],
         hang_nhanh,
         hang_che_do,
         [_nut("📊 Trạng thái chi tiết", "tt"), _nut("📖 Hướng dẫn", "hd")],
@@ -122,6 +123,114 @@ def man_starters(bang: str, so_moi: int) -> tuple[str, InlineKeyboardMarkup]:
         hang.append([_nut(f"➕ Thêm cả {so_moi} acc làm seeding", "seedall")])
     hang.append([_nut("◀️ Acc seeding", "seed"), *_ve_menu()])
     return bang, InlineKeyboardMarkup(hang)
+
+
+# --------------------------------------------------------------------------
+# Nhóm cho acc seeding tham gia (xem thamgia.py)
+# --------------------------------------------------------------------------
+
+# Telegram giới hạn 100 nút một bàn phím; chừa chỗ cho các nút điều khiển.
+TOI_DA_NUT_NHOM = 40
+
+
+def ma_nut_nhom(link: str) -> str:
+    """'t.me/abc' -> 'abc', 't.me/+MA' -> '+MA'. Đủ ngắn cho callback_data (64 byte)."""
+    return link.removeprefix("t.me/")
+
+
+def man_nhom(
+    nhom: list[tuple[str, str]], da_vao: dict[str, int],
+    so_seeding: int, so_tu_dong: int, co_tu_dong: bool,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """nhom: [(link, tên)]; da_vao: {link: số acc đã vào}."""
+    dong = []
+    for i, (link, ten) in enumerate(nhom, 1):
+        nhan = f"<b>{html.escape(ten)}</b> — {html.escape(link)}" if ten else html.escape(link)
+        n = da_vao.get(link, 0)
+        dong.append(f"{i}. {nhan}" + (f" · <i>{n} acc đã vào</i>" if n else ""))
+    chu = (
+        f"🏘 <b>Nhóm cho acc seeding tham gia</b> ({len(nhom)})\n"
+        + ("\n".join(dong[:TOI_DA_NUT_NHOM]) if dong else "  <i>(trống)</i>")
+        + (f"\n  <i>...và {len(dong) - TOI_DA_NUT_NHOM} nhóm nữa</i>" if len(dong) > TOI_DA_NUT_NHOM else "")
+        + f"\n\nAcc seeding: <b>{so_seeding}</b> · đã đăng nhập để tự vào: <b>{so_tu_dong}</b>\n"
+        + ("<i>Thêm link là các acc đã đăng nhập tự vào luôn. Bấm tên nhóm để mở, 🗑 để xoá.</i>"
+           if co_tu_dong else
+           "<i>Chưa bật tự vào (thiếu API_ID/API_HASH hoặc gói telethon) - "
+           "acc seeding sẽ nhận danh sách link để tự bấm.</i>")
+    )
+    hang = [
+        [InlineKeyboardButton(f"{i}. {ten or link}"[:40], url=f"https://{link}"),
+         _nut("🗑", f"nx:{ma_nut_nhom(link)}")]
+        for i, (link, ten) in enumerate(nhom[:TOI_DA_NUT_NHOM], 1)
+    ]
+    hang.append([_nut("➕ Thêm link", "nhap:nhom"), _nut("📥 Lấy nhóm bot đang quản lý", "nhomlay")])
+    hang.append([_nut("🚀 Cho acc vào ngay", "nhomchay"), _nut("📨 Gửi lại lời mời", "nhommoi")])
+    if len(nhom) > 1:
+        hang.append([_nut("🗑 Xoá tất cả", "nhomxoahet")])
+    hang.append(_ve_menu())
+    return chu, InlineKeyboardMarkup(hang)
+
+
+# Phía acc seeding: mã callback "tg:..." (acc seeding không phải admin nên
+# không đi qua on_menu_button).
+
+def loi_moi(so_nhom: int, co_tu_dong: bool) -> tuple[str, InlineKeyboardMarkup]:
+    chu = (
+        "👋 Bạn vừa được thêm làm <b>acc seeding</b>.\n\n"
+        f"Có <b>{so_nhom}</b> nhóm cần tham gia. Bạn muốn bot <b>tự cho bạn vào</b> "
+        "các nhóm, hay để bạn <b>tự vào</b>?"
+    )
+    hang = []
+    if co_tu_dong:
+        hang.append([InlineKeyboardButton("🤖 Tự động tham gia", callback_data="tg:auto")])
+    hang.append([InlineKeyboardButton("🙋 Để tôi tự vào", callback_data="tg:tay")])
+    if co_tu_dong:
+        chu += (
+            "\n\n<i>Tự động: đăng nhập một lần bằng số điện thoại + mã Telegram gửi về app. "
+            "Bot giữ phiên đăng nhập để vào hộ, kể cả nhóm thêm sau này. "
+            "Huỷ lúc nào cũng được.</i>"
+        )
+    return chu, InlineKeyboardMarkup(hang)
+
+
+def ds_link_tu_vao(
+    nhom: list[tuple[str, str]], ket_qua: dict[str, str], co_tu_dong: bool,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Danh sách link dạng nút để acc tự bấm vào. ket_qua: {link: 'ok'|...}."""
+    if not nhom:
+        return "Hiện chưa có nhóm nào cần tham gia. Có nhóm mới bot sẽ nhắn bạn.", InlineKeyboardMarkup([])
+    con = [(l, t) for l, t in nhom if ket_qua.get(l) != "ok"]
+    chu = (
+        f"🙋 <b>Bấm từng nút để vào nhóm</b> ({len(con)}/{len(nhom)} nhóm chưa vào)\n"
+        "<i>Vào xong nhóm nào thì quay lại bấm nhóm tiếp theo.</i>"
+    )
+    hang = [
+        [InlineKeyboardButton(f"➡️ {t or l}"[:40], url=f"https://{l}")]
+        for l, t in con[:TOI_DA_NUT_NHOM]
+    ]
+    if co_tu_dong:
+        hang.append([InlineKeyboardButton("🤖 Chuyển sang tự động", callback_data="tg:auto")])
+    return chu, InlineKeyboardMarkup(hang)
+
+
+def ban_phim_ma(so_da_bam: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Bàn phím số để nhập mã đăng nhập - mã không bao giờ thành tin nhắn."""
+    chu = (
+        "🔢 Telegram vừa gửi <b>mã đăng nhập</b> vào app Telegram của bạn "
+        "(tin từ tài khoản <b>Telegram</b>).\n\n"
+        "Bấm mã trên bàn phím dưới đây. <b>Đừng gõ mã thành tin nhắn</b> - "
+        "Telegram sẽ huỷ mã ngay.\n\n"
+        f"Mã: <code>{'●' * so_da_bam or '—'}</code>"
+    )
+    so = lambda d: InlineKeyboardButton(d, callback_data=f"tg:so:{d}")  # noqa: E731
+    return chu, InlineKeyboardMarkup([
+        [so("1"), so("2"), so("3")],
+        [so("4"), so("5"), so("6")],
+        [so("7"), so("8"), so("9")],
+        [InlineKeyboardButton("⌫", callback_data="tg:xoa"), so("0"),
+         InlineKeyboardButton("✅ Xong", callback_data="tg:xong")],
+        [InlineKeyboardButton("✖️ Huỷ", callback_data="tg:huy")],
+    ])
 
 
 # --------------------------------------------------------------------------
@@ -204,6 +313,9 @@ NHAP: dict[str, CachNhap] = {
     "at":      CachNhap("Gửi <b>@username</b> được phép nhắc tới.", "/add_username", "link"),
     "delat":   CachNhap("Gửi <b>@username</b> cần bỏ khỏi danh sách cho phép.", "/delete_username", "link"),
     "phone":   CachNhap("Gửi <b>số điện thoại</b> được phép xuất hiện.", "/add_phone", "link"),
+    "nhom":    CachNhap("Gửi <b>link nhóm</b> cho acc seeding tham gia.\nNhiều link: mỗi dòng một link. "
+                         "VD: <code>t.me/tennhom</code> hoặc <code>https://t.me/+AbCdEf...</code>", "/add_join", "nhom"),
+    "delnhom": CachNhap("Gửi <b>link nhóm</b> (hoặc số thứ tự) cần xoá khỏi danh sách tham gia.", "/delete_join", "nhom"),
     "block":   CachNhap("Gửi <b>ID hoặc @username</b> cần chặn cứng ở mọi nhóm.", "/block_user", "main"),
 }
 

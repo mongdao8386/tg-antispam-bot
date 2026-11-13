@@ -31,8 +31,11 @@ from telegram import (
     ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     Message,
     MessageEntity,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     Update,
 )
 from telegram.constants import ChatMemberStatus, ChatType
@@ -52,8 +55,8 @@ from telegram.ext import (
 )
 
 from . import (
-    anhhash, captcha, control, menu, ngucanh, ocr, presets, qrscan, raivai, trunglap, tuhoc,
-    vantay,
+    anhhash, captcha, control, menu, ngucanh, ocr, presets, qrscan, raivai, thamgia, trunglap,
+    tuhoc, vantay,
 )
 from .config import VALID_ACTIONS, Config
 from .detector import MessageFacts, Verdict, analyse
@@ -2429,11 +2432,12 @@ async def cmd_adduser(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     _invalidate_rules(context)
     # Bài họ đã đăng trước đó không còn là "chiến dịch" nữa.
     da_tha = await db.tha_noi_dung_cua(set(ids))
+    moi = _bao_moi(*await _moi_tham_gia(context.application, ids))
     await _quiet_reply(
         update, context,
         f"✅ Thêm <b>{len(ids)}</b> acc seeding ở {_scope_label(scope)}:\n{_danh_sach(ids)}"
         + (f"\n<i>Đã tha {da_tha} nội dung họ từng đăng.</i>" if da_tha else "")
-        + _bao_hong(hong),
+        + _bao_hong(hong) + moi,
     )
 
 
@@ -3195,6 +3199,21 @@ async def _man_hinh(man: str, context: ContextTypes.DEFAULT_TYPE, la_owner: bool
         ten = {u: (t or tag) for u, t, tag, _ in await db.get_starters()}
         return menu.man_seeding(ids, ten)
 
+    if man == "nhom":
+        return menu.man_nhom(
+            await db.cac_nhom(), await db.dem_da_vao(),
+            len(await db.get_fwd_whitelist(GLOBAL)), len(await db.acc_tu_dong()),
+            _tu_dong_duoc(cfg),
+        )
+
+    if man == "nhomxoahet":
+        n = len(await db.cac_nhom())
+        return menu.man_van_ban(
+            f"🗑 Xoá cả <b>{n}</b> nhóm khỏi danh sách tham gia?\n"
+            "<i>Acc đã vào nhóm vẫn ở trong nhóm, chỉ là bot không cho vào nữa.</i>",
+            [[menu._nut("✅ Xoá hết", "nhomxoahet2"), menu._nut("◀️ Không", "nhom")]],
+        )
+
     if man == "starters":
         chu, moi = await _van_ban_starters(context)
         return menu.man_starters(chu, len(moi))
@@ -3362,9 +3381,37 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await control.danh_dau_doi(db)
         _invalidate_rules(context)
         await db.tha_noi_dung_cua(set(moi))
-        bao = f"Đã thêm {len(moi)} acc làm seeding"; man = "seed"
+        gui, _khong = await _moi_tham_gia(context.application, moi)
+        bao = f"Đã thêm {len(moi)} acc làm seeding" + (f", đã hỏi {gui} acc vào nhóm" if gui else "")
+        man = "seed"
     elif man == "hocxoa":
         n = await db.xoa_phan_hoi(None); bao = f"Đã xoá {n} mục"; man = "hoc"
+    elif man == "nx":
+        n = await db.xoa_nhom("t.me/" + tham)
+        bao = "Đã xoá nhóm" if n else "Nhóm đã không còn trong danh sách"; man = "nhom"
+    elif man == "nhomxoahet2":
+        for link, _t in await db.cac_nhom():
+            await db.xoa_nhom(link)
+        bao = "Đã xoá hết"; man = "nhom"
+    elif man in ("nhomlay", "nhommoi", "nhomchay"):
+        await q.answer("Đang làm...")
+        if man == "nhomlay":
+            kq = await _lay_nhom_dang_quan_ly(context)
+        elif man == "nhommoi":
+            kq = await _nhac_lai_moi(context.application)
+        elif not _tu_dong_duoc(cfg):
+            kq = _CHUA_BAT_TU_DONG
+        else:
+            n = _cho_tat_ca_vao(context.application, await db.acc_tu_dong())
+            kq = (f"🚀 {n} acc đang tự vào các nhóm còn thiếu. Xong mỗi acc sẽ nhận báo cáo riêng."
+                  if n else "Chưa có acc nào đăng nhập để tự vào. Bấm 📨 Gửi lại lời mời.")
+        with contextlib.suppress(TelegramError):
+            await q.message.reply_html(kq, disable_web_page_preview=True)
+        chu, kb = await _man_hinh("nhom", context, la_owner)
+        with contextlib.suppress(TelegramError):
+            await q.edit_message_text(chu, parse_mode="HTML", reply_markup=kb,
+                                      disable_web_page_preview=True)
+        return
     elif man == "scan":
         await q.answer("Đang quét...")
         context.args = []
@@ -3408,6 +3455,7 @@ _LENH_NHAP = {
     "link": "cmd_addlink", "dellink": "cmd_dellink",
     "at": "cmd_addat", "delat": "cmd_delat",
     "phone": "cmd_addphone", "block": "cmd_blockuser",
+    "nhom": "cmd_add_join", "delnhom": "cmd_delete_join",
 }
 
 
@@ -3418,6 +3466,9 @@ async def on_nhap_private(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if user is None:
         return
     db, cfg = _db(context), _cfg(context)
+    # Đang đăng nhập cho acc seeding tự vào nhóm (mật khẩu 2 lớp, nút Huỷ).
+    if await _thu_nhan_mat_khau(update, context):
+        return
     chu = (msg.text or "").strip()
     raw = await db.get_setting(f"nhap:{user.id}")
     if not raw:
@@ -3692,19 +3743,23 @@ async def on_panel_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         bot_admins = await _bot_admin_ids(context)
         await q.answer("Đang thêm...")
         them: list[str] = []
+        them_id: list[int] = []
         for uid, ten, tag, _ts in await db.get_starters():
             if uid in cfg.owner_ids or uid in bot_admins or uid in da_co:
                 continue
             if await _dem_nhom_chung(context, uid, nhom) >= toi_thieu:
                 await db.add_fwd_whitelist(GLOBAL, uid)
                 them.append(f"• {html.escape(ten or str(uid))} (<code>{uid}</code>)")
+                them_id.append(uid)
         _invalidate_rules(context)
+        moi_bao = _bao_moi(*await _moi_tham_gia(context.application, them_id))
         try:
             await q.edit_message_reply_markup(reply_markup=None)
             await q.message.reply_html(
                 f"✅ Đã thêm <b>{len(them)}</b> acc seeding cho mọi nhóm:\n"
                 + "\n".join(them[:30])
                 + (f"\n<i>...và {len(them) - 30} acc nữa</i>" if len(them) > 30 else "")
+                + moi_bao
                 if them else "Không có acc nào đủ điều kiện."
             )
         except TelegramError:
@@ -3719,9 +3774,11 @@ async def on_panel_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         except ValueError:
             await q.answer("ID không hợp lệ", show_alert=True)
             return
+        moi_bao = ""
         if loai == "seed":
             await db.add_fwd_whitelist(GLOBAL, uid)
             xong = "Đã thêm làm acc seeding (mọi nhóm)"
+            moi_bao = _bao_moi(*await _moi_tham_gia(context.application, [uid]))
         else:
             await db.add_blacklist(GLOBAL, uid)
             xong = "Đã chặn cứng ở mọi nhóm"
@@ -3729,7 +3786,7 @@ async def on_panel_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await q.answer(xong)
         try:
             await q.edit_message_reply_markup(reply_markup=None)
-            await q.message.reply_html(f"✅ {xong}: <code>{uid}</code>")
+            await q.message.reply_html(f"✅ {xong}: <code>{uid}</code>{moi_bao}")
         except TelegramError:
             pass
         return
@@ -4472,6 +4529,12 @@ _HELP_TEXT = """📖 <b>Hướng dẫn</b>
 /scan_accounts — tự tìm sau khi các acc bấm Start với bot
 /add_user &lt;id | @user, ...&gt; · /delete_user · /list_users
 
+<b>Nhóm cho acc seeding tham gia</b>
+/list_join — danh sách, bấm 🗑 để xoá · /add_join &lt;link, link&gt; · /delete_join &lt;link | số&gt;
+/join_now — cho acc đã đăng nhập vào nốt nhóm còn thiếu
+Thêm acc seeding là bot tự hỏi acc đó: <i>tự động tham gia</i> hay <i>tự vào</i>.
+Acc seeding gõ /dang_xuat để huỷ phiên đăng nhập bot đang giữ.
+
 <b>Từ cấm</b> (ban ngay, có xét ngữ cảnh)
 /preset — nạp bộ dựng sẵn · /delete_preset &lt;tên&gt;
 /add_word &lt;cụm, cụm&gt; · /delete_word · /list_words
@@ -4507,6 +4570,576 @@ tài khoản ảo thì không."""
 
 
 
+# ---------------------------------------------------------------------------
+# Nhóm cho acc seeding tham gia (xem thamgia.py)
+# ---------------------------------------------------------------------------
+
+# Một lượt đăng nhập (gửi số → bấm mã → mật khẩu 2 lớp) bỏ dở quá lâu thì huỷ.
+DANG_NHAP_HET_HAN = 600
+
+
+def _tu_dong_duoc(cfg: Config) -> bool:
+    """Có đủ điều kiện để bot đăng nhập hộ và tự vào nhóm không."""
+    return bool(cfg.api_id and cfg.api_hash) and thamgia.co_telethon()
+
+
+async def _la_seeding(app: Application, uid: int) -> bool:
+    db: Storage = app.bot_data["db"]
+    if await db.in_fwd_whitelist(GLOBAL, uid):
+        return True
+
+    class _Ctx:
+        application = app
+    for gid in await _managed_groups(_Ctx()):
+        if await db.in_fwd_whitelist(gid, uid):
+            return True
+    return False
+
+
+async def _gui(app: Application, uid: int, chu: str, kb=None) -> bool:
+    """Nhắn riêng một acc. False nếu acc chưa bấm Start / đã chặn bot."""
+    try:
+        await app.bot.send_message(
+            uid, chu, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True
+        )
+        return True
+    except Forbidden:
+        return False
+    except TelegramError as exc:
+        log.info("Không nhắn được cho %s: %s", uid, exc)
+        return False
+
+
+async def _moi_tham_gia(app: Application, uids, ep: bool = True) -> tuple[int, int]:
+    """Hỏi acc seeding: bot tự cho vào nhóm, hay tự vào? (đã gửi, chưa gửi được)
+
+    ep=False: chỉ hỏi acc CHƯA TỪNG được hỏi - dùng khi khởi động và khi thêm
+    nhóm, để acc đã trả lời không bị hỏi đi hỏi lại.
+    Acc đã đăng nhập tự vào thì không hỏi nữa, cho vào luôn.
+    """
+    db: Storage = app.bot_data["db"]
+    cfg: Config = app.bot_data["cfg"]
+    nhom = await db.cac_nhom()
+    if not nhom:
+        return 0, 0
+    gui = khong = 0
+    for uid in uids:
+        tt = await db.thong_tin_seeding(uid)
+        if tt and tt[1] and _tu_dong_duoc(cfg):
+            _len_lich_tham_gia(app, uid)
+            continue
+        if tt is not None and not ep:
+            continue
+        chu, kb = menu.loi_moi(len(nhom), _tu_dong_duoc(cfg))
+        if await _gui(app, uid, chu, kb):
+            gui += 1
+        else:
+            khong += 1
+        # Ghi lại là đã hỏi (kể cả khi chưa gửi được - acc bấm Start là
+        # được hỏi lại ở cmd_start).
+        if tt is None:
+            await db.dat_che_do_seeding(uid, "")
+    return gui, khong
+
+
+def _bao_moi(gui: int, khong: int) -> str:
+    if not (gui or khong):
+        return ""
+    return (
+        f"\n📨 Đã hỏi <b>{gui}</b> acc có muốn tự vào nhóm không."
+        + (f" {khong} acc chưa bấm Start với bot - bấm Start là được hỏi." if khong else "")
+    )
+
+
+def _len_lich_tham_gia(app: Application, uid: int) -> None:
+    """Cho một acc đã đăng nhập vào các nhóm còn thiếu, chạy nền."""
+    dang = app.bot_data.setdefault("tham_gia_dang_chay", set())
+    if uid in dang:
+        # Đang chạy: đánh dấu để chạy thêm một lượt khi xong (nhóm mới thêm).
+        app.bot_data.setdefault("tham_gia_chay_lai", set()).add(uid)
+        return
+    dang.add(uid)
+    app.create_task(_chay_tham_gia(app, uid))
+
+
+async def _chay_tham_gia(app: Application, uid: int) -> None:
+    db: Storage = app.bot_data["db"]
+    cfg: Config = app.bot_data["cfg"]
+    dang = app.bot_data.setdefault("tham_gia_dang_chay", set())
+    chay_lai = app.bot_data.setdefault("tham_gia_chay_lai", set())
+    try:
+        while True:
+            chay_lai.discard(uid)
+            tt = await db.thong_tin_seeding(uid)
+            if not tt or not tt[1] or not _tu_dong_duoc(cfg):
+                return
+            nhom = await db.cac_nhom()
+            ten = dict(nhom)
+            da = await db.ket_qua_tham_gia(uid)
+            # Nhóm đã vào hoặc đang chờ duyệt thì thôi; lỗi thì thử lại.
+            con = [thamgia.chuan_hoa(l) for l, _ in nhom
+                   if da.get(l) not in (thamgia.OK, thamgia.CHO_DUYET)]
+            con = [c for c in con if c]
+            if not con:
+                return
+
+            async def _ghi(link: str, kq: str) -> None:
+                await db.ghi_tham_gia(uid, link, kq)
+
+            try:
+                kq = await thamgia.vao_cac_nhom(
+                    cfg.api_id, cfg.api_hash, tt[1], con,
+                    gian_cach=cfg.tham_gia_gian_cach, proxy_url=cfg.proxy_url, khi_xong_mot=_ghi,
+                )
+            except thamgia.LoiDangNhap as exc:
+                await db.luu_phien(uid, "")
+                chu, kb = menu.loi_moi(len(nhom), True)
+                await _gui(app, uid, f"⚠️ {html.escape(str(exc))}\n\n{chu}", kb)
+                log.info("Acc %s: phiên đăng nhập hỏng, đã xoá.", uid)
+                return
+            except Exception as exc:  # mạng, lỗi lạ: báo rồi thôi, lần sau làm tiếp
+                log.warning("Acc %s: không vào được nhóm: %s", uid, exc)
+                await _gui(app, uid, "⚠️ Không kết nối được tới Telegram để vào nhóm. "
+                                     "Bot sẽ thử lại lần sau.")
+                return
+
+            dong = [f"• {html.escape(ten.get(l) or l)} — {thamgia.mo_ta_ket_qua(k)}"
+                    for l, k in kq.items()]
+            ok = sum(1 for k in kq.values() if k == thamgia.OK)
+            log.info("Acc %s: vào %d/%d nhóm.", uid, ok, len(kq))
+            await _gui(app, uid, f"🤖 <b>Đã cho bạn vào {ok}/{len(kq)} nhóm</b>\n" + "\n".join(dong[:40]))
+            if uid not in chay_lai:
+                return
+    finally:
+        dang.discard(uid)
+
+
+def _cho_tat_ca_vao(app: Application, cac_acc: list[tuple[int, str]]) -> int:
+    for uid, _ in cac_acc:
+        _len_lich_tham_gia(app, uid)
+    return len(cac_acc)
+
+
+async def _sau_khi_them_nhom(app: Application, moi: list[str]) -> str:
+    """Thêm nhóm xong: acc tự động thì cho vào, acc tự vào thì gửi link mới."""
+    db: Storage = app.bot_data["db"]
+    cfg: Config = app.bot_data["cfg"]
+    ra = []
+    if _tu_dong_duoc(cfg):
+        n = _cho_tat_ca_vao(app, await db.acc_tu_dong())
+        if n:
+            ra.append(f"🚀 {n} acc đã đăng nhập đang tự vào.")
+    # Acc chọn tự vào: gửi đúng các link mới.
+    nhom = await db.cac_nhom()
+    moi_set = set(moi)
+    nhom_moi = [(l, t) for l, t in nhom if l in moi_set]
+    seeding = set(await db.get_fwd_whitelist(GLOBAL))
+    gui = 0
+    for uid in seeding:
+        tt = await db.thong_tin_seeding(uid)
+        if tt and tt[0] == "tay" and nhom_moi:
+            chu, kb = menu.ds_link_tu_vao(nhom_moi, {}, _tu_dong_duoc(cfg))
+            if await _gui(app, uid, "🆕 Có nhóm mới cần tham gia.\n" + chu, kb):
+                gui += 1
+    if gui:
+        ra.append(f"📨 Đã gửi link mới cho {gui} acc tự vào.")
+    # Acc chưa từng được hỏi (ví dụ thêm bằng cli) thì hỏi.
+    ra.append(_bao_moi(*await _moi_tham_gia(app, seeding, ep=False)).strip())
+    return "\n".join(r for r in ra if r)
+
+
+async def _them_cac_link(app: Application, raw: str) -> str:
+    """Thêm link (dán nhiều link một lúc). Trả về câu báo kết quả."""
+    db: Storage = app.bot_data["db"]
+    links, hong = thamgia.tach_nhieu(raw)
+    moi = []
+    for ln in links:
+        ten = ""
+        if ln.loai == "ten":
+            # Nhóm công khai: lấy tên thật cho dễ nhìn. Không được thì thôi.
+            with contextlib.suppress(TelegramError):
+                ten = (await app.bot.get_chat("@" + ln.gia_tri)).title or ""
+        if await db.them_nhom(ln.link, ten):
+            moi.append(ln.link)
+    if not links:
+        return ("Không thấy link nhóm nào. Gửi dạng <code>t.me/tennhom</code>, "
+                "<code>@tennhom</code> hoặc <code>https://t.me/+AbCd...</code>.")
+    bao = f"✅ Thêm <b>{len(moi)}</b> nhóm" + (
+        f" ({len(links) - len(moi)} nhóm đã có sẵn)" if len(links) > len(moi) else ""
+    ) + "."
+    if hong:
+        bao += "\nKhông đọc được: " + ", ".join(f"<code>{html.escape(h[:40])}</code>" for h in hong[:10])
+    if moi:
+        sau = await _sau_khi_them_nhom(app, moi)
+        if sau:
+            bao += "\n" + sau
+    return bao
+
+
+async def _xoa_cac_link(app: Application, raw: str) -> str:
+    db: Storage = app.bot_data["db"]
+    nhom = await db.cac_nhom()
+    bo = []
+    for phan in re.split(r"[\s,;]+", raw or ""):
+        if not phan:
+            continue
+        if phan.isdigit() and 1 <= int(phan) <= len(nhom):
+            link = nhom[int(phan) - 1][0]
+        else:
+            ln = thamgia.chuan_hoa(phan)
+            link = ln.link if ln else ""
+        if link and link not in bo and await db.xoa_nhom(link):
+            bo.append(link)
+    if not bo:
+        return "Không có nhóm nào khớp. Gửi link hoặc số thứ tự trong danh sách."
+    return f"🗑 Đã xoá <b>{len(bo)}</b> nhóm:\n" + "\n".join(f"• {html.escape(l)}" for l in bo)
+
+
+async def _lay_nhom_dang_quan_ly(context: ContextTypes.DEFAULT_TYPE) -> str:
+    """Thêm mọi nhóm bot đang làm admin vào danh sách tham gia.
+
+    Nhóm công khai dùng t.me/tên. Nhóm riêng thì bot tạo một link mời RIÊNG
+    (create_chat_invite_link) - không dùng export_chat_invite_link vì hàm đó
+    huỷ link mời chính của nhóm, ai đang giữ link cũ sẽ không vào được nữa.
+    """
+    app, db = context.application, _db(context)
+    moi, loi = [], []
+    for gid in await _managed_groups(context):
+        try:
+            chat = await context.bot.get_chat(gid)
+            if chat.username:
+                ln = thamgia.LinkNhom("ten", chat.username.lower())
+            else:
+                inv = await context.bot.create_chat_invite_link(gid, name="acc seeding")
+                ln = thamgia.chuan_hoa(inv.invite_link)
+            if ln and await db.them_nhom(ln.link, chat.title or ""):
+                moi.append(ln.link)
+        except TelegramError as exc:
+            loi.append(f"<code>{gid}</code>: {html.escape(str(exc)[:60])}")
+    bao = f"📥 Thêm <b>{len(moi)}</b> nhóm bot đang quản lý."
+    if loi:
+        bao += (f"\n{len(loi)} nhóm không lấy được link (bot cần quyền <i>mời người dùng</i>):\n"
+                + "\n".join(loi[:10]))
+    if moi:
+        sau = await _sau_khi_them_nhom(app, moi)
+        if sau:
+            bao += "\n" + sau
+    return bao
+
+
+async def _nhac_lai_moi(app: Application) -> str:
+    """Nút 📨: hỏi lại mọi acc seeding chưa đăng nhập tự vào."""
+    db: Storage = app.bot_data["db"]
+    cfg: Config = app.bot_data["cfg"]
+    nhom = await db.cac_nhom()
+    if not nhom:
+        return "Chưa có nhóm nào trong danh sách."
+    gui = khong = 0
+    for uid in set(await db.get_fwd_whitelist(GLOBAL)):
+        tt = await db.thong_tin_seeding(uid)
+        if tt and tt[1]:
+            continue
+        if tt and tt[0] == "tay":
+            chu, kb = menu.ds_link_tu_vao(nhom, await db.ket_qua_tham_gia(uid), _tu_dong_duoc(cfg))
+        else:
+            chu, kb = menu.loi_moi(len(nhom), _tu_dong_duoc(cfg))
+            if tt is None:
+                await db.dat_che_do_seeding(uid, "")
+        if await _gui(app, uid, chu, kb):
+            gui += 1
+        else:
+            khong += 1
+    return f"Đã nhắn {gui} acc" + (f", {khong} acc chưa bấm Start" if khong else "")
+
+
+# --- Lệnh gõ tay ---
+
+async def cmd_add_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/add_join <link...> — thêm nhóm cho acc seeding tham gia."""
+    if not await _require_admin(update, context):
+        return
+    raw = " ".join(context.args or [])
+    if not raw:
+        await _quiet_reply(update, context, "Dùng: <code>/add_join t.me/nhom1 t.me/+AbCd...</code>")
+        return
+    await _quiet_reply(update, context, await _them_cac_link(context.application, raw))
+
+
+async def cmd_delete_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/delete_join <link|số...> — bỏ nhóm khỏi danh sách tham gia."""
+    if not await _require_admin(update, context):
+        return
+    raw = " ".join(context.args or [])
+    if not raw:
+        await _quiet_reply(update, context, "Dùng: <code>/delete_join 2</code> hoặc <code>/delete_join t.me/nhom1</code>")
+        return
+    await _quiet_reply(update, context, await _xoa_cac_link(context.application, raw))
+
+
+async def cmd_list_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/list_join — danh sách nhóm tham gia, kèm nút thao tác."""
+    if not await _require_admin(update, context):
+        return
+    await _mo_menu(update, context, "nhom")
+
+
+async def cmd_join_now(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/join_now — cho mọi acc đã đăng nhập vào các nhóm còn thiếu."""
+    if not await _require_admin(update, context):
+        return
+    if not _tu_dong_duoc(_cfg(context)):
+        await _quiet_reply(update, context, _CHUA_BAT_TU_DONG)
+        return
+    n = _cho_tat_ca_vao(context.application, await _db(context).acc_tu_dong())
+    await _quiet_reply(update, context, f"🚀 {n} acc đang tự vào các nhóm còn thiếu." if n
+                       else "Chưa có acc nào đăng nhập để tự vào.")
+
+
+_CHUA_BAT_TU_DONG = (
+    "Chưa bật tự vào nhóm. Cần:\n"
+    "1. Lấy <b>API_ID</b> và <b>API_HASH</b> ở my.telegram.org → API development tools\n"
+    "2. Điền vào <code>.env</code>\n"
+    "3. <code>pip install telethon</code> rồi chạy lại bot"
+)
+
+
+# --- Phía acc seeding: nút "tg:..." và các bước đăng nhập ---
+
+def _dang_nhap(context: ContextTypes.DEFAULT_TYPE) -> dict:
+    return context.application.bot_data.setdefault("dang_nhap", {})
+
+
+async def _huy_dang_nhap(context: ContextTypes.DEFAULT_TYPE, uid: int) -> None:
+    st = _dang_nhap(context).pop(uid, None)
+    p = st.get("p") if st else None
+    if p is not None:
+        with contextlib.suppress(Exception):
+            await p.client.disconnect()
+
+
+async def _lay_dang_nhap(context: ContextTypes.DEFAULT_TYPE, uid: int) -> dict | None:
+    st = _dang_nhap(context).get(uid)
+    if st and time.time() - st["ts"] > DANG_NHAP_HET_HAN:
+        await _huy_dang_nhap(context, uid)
+        return None
+    return st
+
+
+async def _xong_dang_nhap(update: Update, context: ContextTypes.DEFAULT_TYPE, uid: int, phien: str) -> None:
+    await _huy_dang_nhap(context, uid)
+    await _db(context).luu_phien(uid, phien)
+    log.info("Acc %s đã đăng nhập để tự vào nhóm.", uid)
+    n = len(await _db(context).cac_nhom())
+    await context.bot.send_message(
+        uid,
+        f"✅ Đăng nhập xong. Bot đang cho bạn vào <b>{n}</b> nhóm - mỗi nhóm cách nhau "
+        f"khoảng {_cfg(context).tham_gia_gian_cach} giây để Telegram không khoá tạm. "
+        "Xong bot sẽ báo.\n\n<i>Muốn huỷ: /dang_xuat</i>",
+        parse_mode="HTML",
+    )
+    _len_lich_tham_gia(context.application, uid)
+
+
+async def on_tham_gia_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if q is None or q.message is None:
+        return
+    cfg, db = _cfg(context), _db(context)
+    uid = q.from_user.id
+    if not (uid in cfg.owner_ids or await _la_seeding(context.application, uid)):
+        await q.answer("Bạn không còn là acc seeding.", show_alert=True)
+        return
+    data = (q.data or "")[3:]
+
+    async def _sua(chu: str, kb=None) -> None:
+        with contextlib.suppress(TelegramError):
+            await q.edit_message_text(chu, parse_mode="HTML", reply_markup=kb,
+                                      disable_web_page_preview=True)
+
+    if data == "tay":
+        await db.dat_che_do_seeding(uid, "tay")
+        await q.answer()
+        chu, kb = menu.ds_link_tu_vao(await db.cac_nhom(), await db.ket_qua_tham_gia(uid),
+                                      _tu_dong_duoc(cfg))
+        await _sua(chu, kb)
+        return
+
+    if data == "auto":
+        if not _tu_dong_duoc(cfg):
+            await q.answer("Chủ bot chưa bật tính năng này. Chọn 🙋 Để tôi tự vào.", show_alert=True)
+            return
+        tt = await db.thong_tin_seeding(uid)
+        if tt and tt[1]:
+            await q.answer("Bạn đã đăng nhập rồi")
+            _len_lich_tham_gia(context.application, uid)
+            await _sua("🤖 Bot đang cho bạn vào các nhóm còn thiếu. Xong sẽ báo.")
+            return
+        await _huy_dang_nhap(context, uid)
+        _dang_nhap(context)[uid] = {"buoc": "so", "ts": time.time()}
+        await q.answer()
+        await _sua("🤖 <b>Tự động tham gia</b>\n\nBước 1/2: bấm nút <b>📱 Gửi số điện thoại</b> "
+                   "ở dưới khung chat (số của chính tài khoản này).")
+        with contextlib.suppress(TelegramError):
+            await context.bot.send_message(
+                uid, "👇 Bấm nút dưới đây",
+                reply_markup=ReplyKeyboardMarkup(
+                    [[KeyboardButton("📱 Gửi số điện thoại", request_contact=True)], ["✖️ Huỷ"]],
+                    resize_keyboard=True, one_time_keyboard=True,
+                ),
+            )
+        return
+
+    # --- Bàn phím mã ---
+    st = await _lay_dang_nhap(context, uid)
+    if data == "huy":
+        await _huy_dang_nhap(context, uid)
+        await q.answer("Đã huỷ")
+        chu, kb = menu.loi_moi(len(await db.cac_nhom()), _tu_dong_duoc(cfg))
+        await _sua("Đã huỷ đăng nhập.\n\n" + chu, kb)
+        return
+    if not st or st.get("buoc") != "ma":
+        await q.answer("Lượt đăng nhập đã hết hạn. Bấm 🤖 Tự động tham gia lại.", show_alert=True)
+        return
+    p = st["p"]
+    st["ts"] = time.time()
+    if data.startswith("so:"):
+        if len(p.ma) < 8:
+            p.ma += data[3:]
+        await q.answer()
+        await _sua(*menu.ban_phim_ma(len(p.ma)))
+        return
+    if data == "xoa":
+        p.ma = p.ma[:-1]
+        await q.answer()
+        await _sua(*menu.ban_phim_ma(len(p.ma)))
+        return
+    if data == "xong":
+        if len(p.ma) < 5:
+            await q.answer("Mã có 5 chữ số", show_alert=True)
+            return
+        await q.answer("Đang đăng nhập...")
+        try:
+            phien = await thamgia.nhap_ma(p)
+        except thamgia.LoiDangNhap as exc:
+            await _sua(f"⚠️ {html.escape(str(exc))}\n\n" + menu.ban_phim_ma(0)[0], menu.ban_phim_ma(0)[1])
+            return
+        except Exception as exc:
+            log.warning("Đăng nhập acc %s lỗi: %s", uid, exc)
+            await _huy_dang_nhap(context, uid)
+            await _sua("⚠️ Không đăng nhập được. Thử lại sau.")
+            return
+        if p.can_mat_khau:
+            st["buoc"] = "mk"
+            await _sua("🔐 Tài khoản bật <b>xác minh 2 bước</b>.\n\nGửi <b>mật khẩu 2 lớp</b> "
+                       "thành một tin nhắn ở đây. Bot xoá tin đó ngay sau khi đọc.\n\n"
+                       "<i>Gõ huy để bỏ.</i>")
+            return
+        await _sua("✅ Đã đăng nhập.")
+        await _xong_dang_nhap(update, context, uid, phien)
+        return
+    await q.answer()
+
+
+async def on_contact_private(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Acc seeding bấm 📱 Gửi số điện thoại."""
+    msg = update.effective_message
+    user = update.effective_user
+    if msg is None or user is None or msg.contact is None:
+        return
+    st = await _lay_dang_nhap(context, user.id)
+    if not st or st.get("buoc") != "so":
+        return
+    if msg.contact.user_id != user.id:
+        await msg.reply_text("Đây không phải số của bạn. Bấm nút 📱 Gửi số điện thoại.")
+        return
+    cfg = _cfg(context)
+    so = "+" + msg.contact.phone_number.lstrip("+")
+    await msg.reply_text("Đang gửi mã...", reply_markup=ReplyKeyboardRemove())
+    try:
+        p = await thamgia.gui_ma(cfg.api_id, cfg.api_hash, so, cfg.proxy_url)
+    except thamgia.LoiDangNhap as exc:
+        await _huy_dang_nhap(context, user.id)
+        await msg.reply_html(f"⚠️ {html.escape(str(exc))}")
+        return
+    except Exception as exc:
+        log.warning("Không gửi được mã cho acc %s: %s", user.id, exc)
+        await _huy_dang_nhap(context, user.id)
+        await msg.reply_html("⚠️ Không kết nối được tới Telegram để gửi mã. Thử lại sau.")
+        return
+    st.update(buoc="ma", p=p, ts=time.time())
+    chu, kb = menu.ban_phim_ma(0)
+    await msg.reply_html(chu, reply_markup=kb)
+
+
+async def _thu_nhan_mat_khau(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Tin nhắn riêng có phải mật khẩu 2 lớp / nút Huỷ của lượt đăng nhập không."""
+    user = update.effective_user
+    msg = update.effective_message
+    if user is None or msg is None:
+        return False
+    st = await _lay_dang_nhap(context, user.id)
+    if not st:
+        return False
+    chu = (msg.text or "").strip()
+    if chu.lower() in ("huy", "huỷ", "hủy", "✖️ huỷ", "cancel"):
+        await _huy_dang_nhap(context, user.id)
+        await msg.reply_text("Đã huỷ đăng nhập.", reply_markup=ReplyKeyboardRemove())
+        return True
+    if st.get("buoc") == "so":
+        await msg.reply_text("Bấm nút 📱 Gửi số điện thoại ở dưới khung chat (hoặc gõ huy để bỏ).")
+        return True
+    if st.get("buoc") == "ma":
+        # Gõ mã thành tin nhắn: Telegram thấy mã bị gửi đi là huỷ ngay.
+        with contextlib.suppress(TelegramError):
+            await msg.delete()
+        await _huy_dang_nhap(context, user.id)
+        chu, kb = menu.loi_moi(len(await _db(context).cac_nhom()), True)
+        await context.bot.send_message(
+            user.id,
+            "⚠️ Mã phải bấm trên bàn phím nút của bot, không gõ thành tin nhắn - "
+            "Telegram đã huỷ mã đó. Làm lại từ đầu:\n\n" + chu,
+            parse_mode="HTML", reply_markup=kb,
+        )
+        return True
+    if st.get("buoc") != "mk":
+        return False
+    # Xoá ngay tin chứa mật khẩu, trước cả khi thử.
+    with contextlib.suppress(TelegramError):
+        await msg.delete()
+    try:
+        phien = await thamgia.nhap_mat_khau(st["p"], chu)
+    except thamgia.LoiDangNhap as exc:
+        st["ts"] = time.time()
+        await context.bot.send_message(user.id, f"⚠️ {exc}")
+        return True
+    except Exception as exc:
+        log.warning("Đăng nhập 2 bước acc %s lỗi: %s", user.id, exc)
+        await _huy_dang_nhap(context, user.id)
+        await context.bot.send_message(user.id, "⚠️ Không đăng nhập được. Thử lại sau.")
+        return True
+    await _xong_dang_nhap(update, context, user.id, phien)
+    return True
+
+
+async def cmd_dang_xuat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/dang_xuat — acc seeding huỷ phiên đăng nhập bot đang giữ."""
+    msg = update.effective_message
+    user = update.effective_user
+    if msg is None or user is None or msg.chat.type != ChatType.PRIVATE:
+        return
+    db, cfg = _db(context), _cfg(context)
+    await _huy_dang_nhap(context, user.id)
+    tt = await db.thong_tin_seeding(user.id)
+    if not tt or not tt[1]:
+        await msg.reply_text("Bot không giữ phiên đăng nhập nào của bạn.")
+        return
+    with contextlib.suppress(Exception):
+        await thamgia.dang_xuat(cfg.api_id, cfg.api_hash, tt[1], cfg.proxy_url)
+    await db.luu_phien(user.id, "")
+    log.info("Acc %s đã đăng xuất khỏi bot.", user.id)
+    await msg.reply_text("🚪 Đã đăng xuất. Bot không còn giữ quyền vào tài khoản của bạn.")
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Chào hỏi khi người dùng bấm Start trong chat riêng."""
     msg = update.effective_message
@@ -4526,6 +5159,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     is_owner = user is not None and user.id in _cfg(context).owner_ids
     if is_owner or (user and await db.is_bot_admin(user.id)):
         await _mo_menu(update, context)
+        await _hoi_seeding_khi_start(context, user.id)
         return
 
     # Người thường → chỉ hiện ID
@@ -4537,6 +5171,32 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"ID của bạn: <code>{uid}</code>\n\n"
         "Bấm vào dãy số trên để copy. Gõ /id bất cứ lúc nào để xem lại.",
     )
+    if user:
+        await _hoi_seeding_khi_start(context, user.id)
+
+
+async def _hoi_seeding_khi_start(context: ContextTypes.DEFAULT_TYPE, uid: int) -> None:
+    """Acc seeding bấm Start mà chưa chọn cách vào nhóm thì hỏi.
+
+    Đây là chỗ hỏi được những acc bị thêm làm seeding TRƯỚC khi bấm Start
+    (bot không nhắn trước được cho người chưa từng bấm Start).
+    """
+    app = context.application
+    if not await _la_seeding(app, uid):
+        return
+    tt = await _db(context).thong_tin_seeding(uid)
+    if tt and tt[1]:
+        if _tu_dong_duoc(_cfg(context)):
+            _len_lich_tham_gia(app, uid)
+        return
+    if tt and tt[0] == "tay":
+        nhom = await _db(context).cac_nhom()
+        if nhom:
+            chu, kb = menu.ds_link_tu_vao(nhom, await _db(context).ket_qua_tham_gia(uid),
+                                          _tu_dong_duoc(_cfg(context)))
+            await _gui(app, uid, chu, kb)
+        return
+    await _moi_tham_gia(app, [uid], ep=True)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -4590,6 +5250,8 @@ _OWNER_CMDS = [
     BotCommand("add_user", "👥 Thêm acc seeding"),
     BotCommand("starters", "📋 Ai đã bấm Start (ID để copy)"),
     BotCommand("scan_accounts", "🔎 Tự tìm acc seeding"),
+    BotCommand("list_join", "🏘 Nhóm cho acc seeding tham gia"),
+    BotCommand("add_join", "➕ Thêm link nhóm cho seeding vào"),
     BotCommand("add_link", "🔗 Cho phép domain"),
     BotCommand("add_username", "@ Cho phép nhắc @"),
     BotCommand("block_user", "⛔ Chặn cứng người/kênh"),
@@ -4885,6 +5547,11 @@ async def _post_init(app: Application) -> None:
         application = app
     await _tha_noi_dung_seeding(_Ctx())
 
+    # Acc seeding tự vào nhóm: hỏi acc chưa từng được hỏi, cho acc đã đăng
+    # nhập vào nốt nhóm còn thiếu (bot tắt giữa chừng lần trước). Chạy nền,
+    # không bắt khởi động phải chờ.
+    app.create_task(_khoi_dong_tham_gia(app))
+
     # Dọn bộ nhớ nội dung mỗi ngày. Nội dung chỉ một người đăng thì không
     # bao giờ thành chiến dịch, giữ lại chỉ làm phình database.
     if app.job_queue:
@@ -4912,6 +5579,23 @@ async def _sao_luu(context: ContextTypes.DEFAULT_TYPE) -> None:
         log.info("Sao lưu database: %s", tep.name)
     except Exception as exc:  # sao lưu hỏng không được làm sập bot
         log.warning("Sao lưu database thất bại: %s", exc)
+
+
+async def _khoi_dong_tham_gia(app: Application) -> None:
+    db: Storage = app.bot_data["db"]
+    cfg: Config = app.bot_data["cfg"]
+    try:
+        nhom = await db.cac_nhom()
+        if not nhom:
+            return
+        gui, _ = await _moi_tham_gia(app, await db.get_fwd_whitelist(GLOBAL), ep=False)
+        n = _cho_tat_ca_vao(app, await db.acc_tu_dong()) if _tu_dong_duoc(cfg) else 0
+        log.info("Nhóm tham gia: %d nhóm · hỏi %d acc mới · %d acc tự vào.", len(nhom), gui, n)
+        if (cfg.api_id or cfg.api_hash) and not _tu_dong_duoc(cfg):
+            log.warning("Có API_ID/API_HASH nhưng thiếu gói telethon (pip install telethon) "
+                        "hoặc thiếu một trong hai biến - acc seeding chỉ tự vào bằng tay được.")
+    except Exception:
+        log.exception("Không khởi động được phần tự vào nhóm")
 
 
 async def _tha_noi_dung_seeding(context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -5046,6 +5730,15 @@ def build_application(cfg: Config) -> Application:
     app.add_handler(CallbackQueryHandler(on_panel_button, pattern=r"^p:"))
     app.add_handler(CallbackQueryHandler(on_captcha_button, pattern=r"^cap:"))
     app.add_handler(CallbackQueryHandler(on_menu_button, pattern=r"^m:"))
+    app.add_handler(CallbackQueryHandler(on_tham_gia_button, pattern=r"^tg:"))
+    app.add_handler(CommandHandler("add_join", cmd_add_join))
+    app.add_handler(CommandHandler("delete_join", cmd_delete_join))
+    app.add_handler(CommandHandler("list_join", cmd_list_join))
+    app.add_handler(CommandHandler("join_now", cmd_join_now))
+    app.add_handler(CommandHandler("dang_xuat", cmd_dang_xuat))
+    app.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & filters.CONTACT, on_contact_private
+    ))
     app.add_handler(CommandHandler("services", cmd_services))
     app.add_handler(CommandHandler("anon", cmd_anon))
     app.add_handler(CommandHandler("add_phone", cmd_addphone))

@@ -168,6 +168,34 @@ CREATE TABLE IF NOT EXISTS media_hashes (
 CREATE INDEX IF NOT EXISTS idx_media_hashes_so
     ON media_hashes (chat_id, media_type, created_at, file_hash, duration);
 CREATE INDEX IF NOT EXISTS idx_media_hashes_uid ON media_hashes (chat_id, file_uid);
+
+-- Nhóm mà acc seeding cần vào (xem thamgia.py). `link` đã chuẩn hoá:
+-- "t.me/tennhom" hoặc "t.me/+maMoi".
+CREATE TABLE IF NOT EXISTS nhom_tham_gia (
+    link TEXT PRIMARY KEY,
+    ten  TEXT    NOT NULL DEFAULT '',
+    ts   INTEGER NOT NULL
+);
+
+-- Acc seeding chọn cách vào nhóm: 'auto' (bot đăng nhập hộ rồi tự vào),
+-- 'tay' (tự bấm link), '' (chưa trả lời). `phien` là StringSession của
+-- Telethon - cầm nó là cầm cả tài khoản, nên chỉ có khi chọn 'auto'.
+CREATE TABLE IF NOT EXISTS seeding_tham_gia (
+    user_id INTEGER PRIMARY KEY,
+    che_do  TEXT    NOT NULL DEFAULT '',
+    phien   TEXT    NOT NULL DEFAULT '',
+    ts      INTEGER NOT NULL
+);
+
+-- Kết quả từng lần cho một acc vào một nhóm, để không vào lại nhóm đã vào.
+-- ket_qua: 'ok' | 'cho_duyet' | 'loi:<lý do>'
+CREATE TABLE IF NOT EXISTS da_tham_gia (
+    user_id INTEGER NOT NULL,
+    link    TEXT    NOT NULL,
+    ket_qua TEXT    NOT NULL,
+    ts      INTEGER NOT NULL,
+    PRIMARY KEY (user_id, link)
+);
 """
 
 
@@ -1174,3 +1202,109 @@ class Storage:
 
     async def sao_luu(self, thu_muc: Path, giu: int = 14) -> Path:
         return await self._run(self._sao_luu, thu_muc, giu)
+
+    # -- nhóm cho acc seeding tham gia (xem thamgia.py) --------------------
+
+    def _them_nhom(self, link: str, ten: str = "") -> bool:
+        cur = self._conn.execute(
+            "INSERT OR IGNORE INTO nhom_tham_gia (link, ten, ts) VALUES (?,?,?)",
+            (link, ten[:80], int(time.time())),
+        )
+        if not cur.rowcount and ten:
+            self._conn.execute("UPDATE nhom_tham_gia SET ten=? WHERE link=?", (ten[:80], link))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    async def them_nhom(self, link: str, ten: str = "") -> bool:
+        """Thêm link nhóm. True nếu là link mới."""
+        return await self._run(self._them_nhom, link, ten)
+
+    def _xoa_nhom(self, link: str) -> int:
+        cur = self._conn.execute("DELETE FROM nhom_tham_gia WHERE link=?", (link,))
+        self._conn.execute("DELETE FROM da_tham_gia WHERE link=?", (link,))
+        self._conn.commit()
+        return cur.rowcount
+
+    async def xoa_nhom(self, link: str) -> int:
+        return await self._run(self._xoa_nhom, link)
+
+    def _cac_nhom(self) -> list[tuple[str, str]]:
+        return self._conn.execute(
+            "SELECT link, ten FROM nhom_tham_gia ORDER BY rowid"
+        ).fetchall()
+
+    async def cac_nhom(self) -> list[tuple[str, str]]:
+        """[(link, tên)] theo thứ tự thêm vào - số thứ tự trong menu dựa vào đây."""
+        return await self._run(self._cac_nhom)
+
+    def _dat_che_do_seeding(self, user_id: int, che_do: str) -> None:
+        self._conn.execute(
+            "INSERT INTO seeding_tham_gia (user_id, che_do, ts) VALUES (?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET che_do=excluded.che_do, ts=excluded.ts",
+            (user_id, che_do, int(time.time())),
+        )
+        self._conn.commit()
+
+    async def dat_che_do_seeding(self, user_id: int, che_do: str) -> None:
+        await self._run(self._dat_che_do_seeding, user_id, che_do)
+
+    def _luu_phien(self, user_id: int, phien: str) -> None:
+        self._conn.execute(
+            "INSERT INTO seeding_tham_gia (user_id, che_do, phien, ts) VALUES (?,?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET phien=excluded.phien, "
+            "che_do=excluded.che_do, ts=excluded.ts",
+            (user_id, "auto" if phien else "", phien, int(time.time())),
+        )
+        self._conn.commit()
+
+    async def luu_phien(self, user_id: int, phien: str) -> None:
+        """Lưu phiên đăng nhập (chuỗi rỗng = xoá phiên)."""
+        await self._run(self._luu_phien, user_id, phien)
+
+    def _thong_tin_seeding(self, user_id: int) -> tuple[str, str] | None:
+        row = self._conn.execute(
+            "SELECT che_do, phien FROM seeding_tham_gia WHERE user_id=?", (user_id,)
+        ).fetchone()
+        return (row[0], row[1]) if row else None
+
+    async def thong_tin_seeding(self, user_id: int) -> tuple[str, str] | None:
+        """(chế độ, phiên) hoặc None nếu acc chưa từng được hỏi."""
+        return await self._run(self._thong_tin_seeding, user_id)
+
+    def _acc_tu_dong(self) -> list[tuple[int, str]]:
+        return self._conn.execute(
+            "SELECT user_id, phien FROM seeding_tham_gia WHERE phien != ''"
+        ).fetchall()
+
+    async def acc_tu_dong(self) -> list[tuple[int, str]]:
+        """[(user_id, phiên)] của mọi acc đã đăng nhập cho bot tự vào nhóm."""
+        return await self._run(self._acc_tu_dong)
+
+    def _ghi_tham_gia(self, user_id: int, link: str, ket_qua: str) -> None:
+        self._conn.execute(
+            "INSERT INTO da_tham_gia (user_id, link, ket_qua, ts) VALUES (?,?,?,?) "
+            "ON CONFLICT(user_id, link) DO UPDATE SET ket_qua=excluded.ket_qua, ts=excluded.ts",
+            (user_id, link, ket_qua[:120], int(time.time())),
+        )
+        self._conn.commit()
+
+    async def ghi_tham_gia(self, user_id: int, link: str, ket_qua: str) -> None:
+        await self._run(self._ghi_tham_gia, user_id, link, ket_qua)
+
+    def _ket_qua_tham_gia(self, user_id: int) -> dict[str, str]:
+        return dict(self._conn.execute(
+            "SELECT link, ket_qua FROM da_tham_gia WHERE user_id=?", (user_id,)
+        ).fetchall())
+
+    async def ket_qua_tham_gia(self, user_id: int) -> dict[str, str]:
+        """{link: kết quả} của một acc."""
+        return await self._run(self._ket_qua_tham_gia, user_id)
+
+    def _dem_da_vao(self) -> dict[str, int]:
+        return dict(self._conn.execute(
+            "SELECT link, COUNT(*) FROM da_tham_gia WHERE ket_qua='ok' GROUP BY link"
+        ).fetchall())
+
+    async def dem_da_vao(self) -> dict[str, int]:
+        """{link: số acc đã vào} - hiện cạnh từng nhóm trong menu."""
+        return await self._run(self._dem_da_vao)

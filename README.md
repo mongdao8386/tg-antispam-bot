@@ -410,6 +410,54 @@ Bảo từng acc seeding mở chat riêng với bot rồi bấm **Start** một 
 bot. Muốn bot tự lọc thì dùng `/scan_accounts` — nó đếm số nhóm chung, acc có mặt ở
 2/3 số nhóm trở lên mới coi là của bạn.
 
+## Acc seeding tự vào nhóm
+
+Menu → 🏘 **Nhóm tham gia**: danh sách nhóm mà acc seeding cần vào. Thao tác thẳng trên
+từng nhóm: bấm tên để mở nhóm, 🗑 để xoá. Ngoài ra:
+
+| Nút | Làm gì |
+|---|---|
+| ➕ Thêm link | Dán một hoặc nhiều link: `t.me/nhom`, `@nhom`, `https://t.me/+AbCd…`, `t.me/joinchat/…` |
+| 📥 Lấy nhóm bot đang quản lý | Thêm mọi nhóm bot đang làm admin. Nhóm riêng: bot tạo một link mời **riêng** (không đụng link mời chính của nhóm) — cần quyền *mời người dùng* |
+| 🚀 Cho acc vào ngay | Acc đã đăng nhập vào nốt những nhóm còn thiếu |
+| 📨 Gửi lại lời mời | Nhắn lại cho acc chưa đăng nhập |
+
+Lệnh gõ tương đương: `/list_join`, `/add_join <link…>`, `/delete_join <link | số thứ tự>`, `/join_now`.
+
+**Mỗi khi một acc được thêm làm seeding**, bot nhắn riêng cho acc đó:
+*“Bạn muốn bot tự cho bạn vào các nhóm, hay để bạn tự vào?”*
+
+- **🙋 Để tôi tự vào** — bot gửi danh sách nhóm dạng nút, bấm từng nút là vào. Có nhóm mới
+  thì bot gửi thêm nút của nhóm mới.
+- **🤖 Tự động tham gia** — acc đăng nhập **một lần**: bấm 📱 *Gửi số điện thoại* (Telegram
+  chỉ cho gửi số của chính mình), rồi bấm mã đăng nhập trên **bàn phím nút** của bot
+  (gõ mã thành tin nhắn là Telegram huỷ mã ngay), có mật khẩu 2 lớp thì gửi mật khẩu — bot
+  xoá tin đó ngay. Xong bot vào lần lượt từng nhóm, mỗi nhóm cách nhau ~20 giây, rồi báo
+  kết quả. Nhóm thêm sau này acc cũng tự vào luôn.
+
+Acc chưa bấm Start với bot thì bot không nhắn trước được (Telegram cấm) — acc bấm Start là
+được hỏi ngay.
+
+**Vì sao phải đăng nhập?** Bot API không cho bot kéo người khác vào nhóm, kể cả khi bot là
+admin. Chỉ chính tài khoản đó mới vào được, nên bot cần giữ phiên đăng nhập của acc.
+
+Để bật kiểu tự động, thêm vào `.env` rồi chạy lại bot:
+
+```
+API_ID=1234567          # lấy ở https://my.telegram.org → API development tools
+API_HASH=abcdef0123...
+THAM_GIA_GIAN_CACH=20   # giây nghỉ giữa hai lần vào nhóm
+```
+
+và `pip install telethon` (đã có trong `requirements.txt`). Thiếu một trong các thứ trên thì
+acc seeding chỉ thấy lựa chọn *tự vào*.
+
+> ⚠️ **Phiên đăng nhập = toàn quyền tài khoản.** Nó nằm trong `antispam.db` (và các bản sao
+> lưu trong `backup/`). Giữ kín các file này. Acc muốn rút quyền: gõ `/dang_xuat` với bot,
+> hoặc vào Telegram → Cài đặt → Thiết bị → kết thúc phiên *Antispam bot seeding*.
+> Vào quá nhiều nhóm quá nhanh, Telegram sẽ khoá tạm acc (FloodWait): bot tự chờ nếu ngắn,
+> chờ quá 10 phút thì dừng và làm nốt ở lần sau.
+
 ## Sao lưu
 
 Whitelist, acc seeding, từ cấm, bộ nhớ chiến dịch, những gì bot đã học — tất cả nằm
@@ -553,6 +601,7 @@ antispam_bot/
   trunglap.py   chống ảnh/video đăng lại trong một nhóm
   tuhoc.py      học từ những lần admin gỡ ban
   captcha.py    captcha khi vào nhóm (phần logic thuần)
+  thamgia.py    acc seeding vào nhóm: đọc link, đăng nhập, vào nhóm (Telethon, tuỳ chọn)
   menu.py       dựng menu nút bấm từ dữ liệu (không gọi Telegram)
   qrscan.py     giải mã QR trong ảnh (OpenCV, tuỳ chọn)
   ocr.py        đọc chữ trong ảnh (Tesseract, tuỳ chọn)
@@ -568,6 +617,7 @@ tests/
   test_trunglap.py  ảnh/video đăng lại: vân tay, database, xoá / reply nghi trùng
   test_captcha.py
   test_menu.py
+  test_thamgia.py   đọc link nhóm, lưu trữ, menu, vòng lặp vào nhóm (client giả)
 ```
 
 ## Bot chạy nhưng không thấy làm gì?
