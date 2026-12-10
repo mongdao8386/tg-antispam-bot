@@ -58,6 +58,10 @@ def main() -> None:
             allowed_updates=[
                 Update.MESSAGE,
                 Update.EDITED_MESSAGE,
+                # Bấm nút: menu, nút captcha. Thiếu dòng này Telegram không gửi
+                # lượt bấm nào về, mọi nút chỉ quay vòng rồi im.
+                Update.CALLBACK_QUERY,
+                # Thành viên vào/ra/bị ban - cần để biết admin vừa xoá tay ai.
                 Update.CHAT_MEMBER,
                 Update.MY_CHAT_MEMBER,
             ],
