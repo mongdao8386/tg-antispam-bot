@@ -457,7 +457,8 @@ Cần bot là admin ở mọi nhóm — Telegram chỉ báo chuyện ai bị ban
 
 ## Giờ mở / đóng nhóm
 
-Mỗi ngày mở nhóm buổi sáng, đóng buổi tối. Nhắn riêng bot một lần:
+Mỗi ngày mở nhóm buổi sáng, đóng buổi tối. **Mọi thao tác làm trong chat riêng với bot**,
+không gõ gì trong nhóm. Nhắn riêng bot một lần (hoặc /menu → 🕐 → ✏️ Đổi giờ):
 
 ```
 /schedule 11:00 23:00
@@ -471,9 +472,11 @@ Mỗi ngày mở nhóm buổi sáng, đóng buổi tối. Nhắn riêng bot mộ
   *Lịch đóng/mở: không ai bấm thì tự làm* trong ⚙️ thì giữ nguyên). Owner chưa bấm Start
   với bot thì câu hỏi gửi vào bot logs. Kết quả (đóng được mấy nhóm, nhóm nào lỗi và vì
   sao) ghi vào bot logs.
-- **Đóng / mở tay** bất cứ lúc nào: `/close_group`, `/open_group`, hoặc menu → 🕐. Nhắn
-  riêng = mọi nhóm theo lịch; gõ trong một nhóm = chỉ nhóm đó; kèm chat_id = các nhóm đó.
-- **Nhóm không theo lịch** (nhóm mở 24/24): gõ `/schedule off` ngay trong nhóm đó.
+- **Từng nhóm bằng nút**: /menu → 🕐 → **📋 Từng nhóm** — danh sách tên nhóm kèm 🔓 đang
+  mở / 🔒 đang đóng. Bấm một nhóm để đóng / mở riêng nhóm đó, hoặc bỏ chọn *Theo lịch*
+  cho nhóm mở 24/24.
+- **Bằng lệnh**: `/close_group`, `/open_group` — mọi nhóm theo lịch; kèm chat_id
+  (`/open_group -100…`) = chỉ nhóm đó. `/schedule off -100…` = nhóm đó không theo lịch.
 - `/schedule` xem lịch và lần đóng/mở gần nhất · `/schedule off` / `on` tắt / bật lịch.
 
 Giờ tính theo giờ Việt Nam, lịch lưu trong database nên khởi động lại không mất. Bot cần
@@ -580,7 +583,7 @@ lại đâu.*
 | 📡 Chiến dịch | Bot đang coi những gì là chiến dịch rải |
 | 🧠 Đã học | Bot học được gì từ những lần bạn gỡ ban |
 | 📋 / ↩️ | Ban gần đây / gỡ lượt vừa rồi |
-| 🕐 Giờ mở/đóng | Xem lịch, đóng / mở mọi nhóm ngay, bật / tắt lịch |
+| 🕐 Giờ mở/đóng | Xem lịch, đổi giờ, đóng / mở mọi nhóm hoặc từng nhóm, bật / tắt lịch |
 | ⏸ / 🧪 | Tạm ngưng / chuyển chế độ thử (chỉ ghi log, không ban) |
 
 Thêm bất kỳ thứ gì: bấm ➕, bot hỏi một câu, bạn trả lời là xong. Menu gọi **đúng hàm
@@ -591,7 +594,7 @@ của lệnh gõ tay**, nên hai đường không bao giờ lệch nhau.
 phản hồi tự xoá sau 20 giây; người không phải admin gõ lệnh thì lệnh bị xoá luôn.
 
 Menu lệnh của Telegram được phân quyền để nhóm luôn im lặng: thành viên thường **không
-thấy lệnh nào**, admin nhóm thấy 17 lệnh hay dùng, owner thấy 32 (bot admin 28) trong chat riêng.
+thấy lệnh nào**, admin nhóm thấy 14 lệnh hay dùng, owner thấy 32 (bot admin 28) trong chat riêng.
 
 ## Kiểm thử
 
@@ -645,7 +648,7 @@ tests/
   test_captcha.py
   test_menu.py
   test_log_channels.py  ba kênh log, admin xoá tay, lệnh /ban
-  test_group_hours.py   giờ mở / đóng nhóm, câu hỏi kèm nút, /close_group, /schedule
+  test_group_hours.py   giờ mở / đóng nhóm, câu hỏi kèm nút, chọn từng nhóm, /schedule
 ```
 
 ## Bot chạy nhưng không thấy làm gì?
