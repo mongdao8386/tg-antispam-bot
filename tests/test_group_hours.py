@@ -475,8 +475,9 @@ def _bam_menu(context, data, user=OWNER, chat=OWNER):
     async def answer(text=None, show_alert=False):
         da["tra_loi"].append((text, show_alert))
 
-    async def edit_message_text(text, **_):
+    async def edit_message_text(text, reply_markup=None, **_):
         da["sua"].append(text)
+        da["nut"] = [b.callback_data for hang in reply_markup.inline_keyboard for b in hang]
 
     async def reply_html(text, **_):
         da["gui"].append(text)
@@ -512,3 +513,128 @@ def test_admin_mot_nhom_khong_dong_duoc_moi_nhom_tu_menu():
     context, bot, db = _moi_truong()
     da = _bam_menu(context, "m:giolam:dong", user=ADMIN, chat=C)
     assert bot.quyen == [] and da["tra_loi"][-1][1] is True
+
+
+# --- Màn hình chọn từng nhóm (mọi thao tác ở chat riêng với bot) -----------------
+
+from antispam_bot import menu as M
+
+
+def _nut(kb):
+    return [(b.text, b.callback_data) for hang in kb.inline_keyboard for b in hang]
+
+
+def test_danh_sach_nhom_hien_trang_thai_va_lat_trang():
+    nhom = [M.NhomGio(-100 - i, f"Nhóm số {i}", i % 3 == 0, i != 5) for i in range(45)]
+    nhom.append(M.NhomGio(-999, "Nhóm mất", None, True))
+    chu, kb = M.man_gio_ds(nhom)
+    assert "Chọn nhóm</b> (46)" in chu and "đang đóng: <b>15</b>" in chu
+    assert "không đọc được: <b>1</b>" in chu and "1 nhóm ghi “ngoài lịch”" in chu
+    nut = _nut(kb)
+    assert nut[0] == ("🔒 Nhóm số 0", "m:gion1:-100")
+    assert ("🔓 Nhóm số 5 · ngoài lịch", "m:gion1:-105") in nut
+    assert ("Sau ▶️", "m:gion:1") in nut and not any(t == "◀️ Trước" for t, _ in nut)
+    assert sum(1 for _, d in nut if d.startswith("m:gion1:")) == M.NHOM_MOT_TRANG
+    # Trang cuối có nhóm không đọc được; trang quá số trang thì về trang cuối.
+    cuoi = (len(nhom) - 1) // M.NHOM_MOT_TRANG
+    _chu, kb = M.man_gio_ds(nhom, 99)
+    nut = _nut(kb)
+    assert ("❔ Nhóm mất", "m:gion1:-999") in nut and ("◀️ Trước", f"m:gion:{cuoi - 1}") in nut
+    # 24 nhóm vừa một trang, không có nút lật.
+    _c, kb = M.man_gio_ds(nhom[:24])
+    assert not any(d.startswith("m:gion:") and t != "🔄 Làm mới" for t, d in _nut(kb))
+    assert all(len(d.encode()) <= 64 for _, d in nut)
+    # Tên dài bị cắt cho vừa nút.
+    _c, kb = M.man_gio_ds([M.NhomGio(-1, "x" * 80, False, True)])
+    assert len(_nut(kb)[0][0]) < 40
+
+
+def test_man_hinh_mot_nhom_chi_hien_viec_nguoc_lai():
+    _c, kb = M.man_gio_nhom(M.NhomGio(C, "Nhóm C", False, True))
+    assert [t for t, _ in _nut(kb)][:2] == ["🔒 Đóng nhóm này", "✅ Theo lịch"]
+    chu, kb = M.man_gio_nhom(M.NhomGio(C, "<Nhóm>", True, False))
+    assert "&lt;Nhóm&gt;" in chu and "đang đóng" in chu and "Ngoài lịch" in chu
+    assert [t for t, _ in _nut(kb)][:2] == ["🔓 Mở nhóm này", "⬜ Theo lịch"]
+    _c, kb = M.man_gio_nhom(M.NhomGio(C, "Nhóm C", None, True))
+    assert [d for _, d in _nut(kb)][:2] == [f"m:giog:dong:{C}", f"m:giog:mo:{C}"]
+
+
+def test_menu_danh_sach_doc_trang_thai_that():
+    context, bot, db = _moi_truong(G.Lich(bat=True, bo={D}))
+    bot.nhom_quyen[C] = G.CLOSED
+    da = _bam_menu(context, "m:gion")
+    chu = da["sua"][-1]
+    assert "Chọn nhóm</b> (3)" in chu and "đang mở: <b>2</b>" in chu and "đang đóng: <b>1</b>" in chu
+
+
+def test_menu_mo_rieng_mot_nhom():
+    context, bot, db = _moi_truong()
+    bot.nhom_quyen[C] = G.CLOSED
+    da = _bam_menu(context, f"m:gion1:{C}")
+    assert "đang đóng" in da["sua"][-1] and da["nut"][0] == f"m:giog:mo:{C}"
+    da = _bam_menu(context, f"m:giog:mo:{C}")
+    assert [(g, p) for g, p, _ in bot.quyen] == [(C, G.OPEN)], "chỉ đúng nhóm đó"
+    assert da["tra_loi"] == [("🔓 Đã mở nhóm", False)]
+    assert "đang mở" in da["sua"][-1], "vẽ lại màn hình nhóm với trạng thái mới"
+    # Bot logs ghi tên nhóm; không tính là "lần đóng/mở gần nhất" của lịch.
+    assert any(c == LOG and f"Nhóm {C}" in t and "Đã mở 1 nhóm" in t for c, t, _ in bot.gui)
+    assert asyncio.run(db.get_setting("gio:cuoi")) is None
+
+
+def test_menu_nhom_loi_thi_bao_ly_do_mot_lan():
+    context, bot, db = _moi_truong()
+    bot.khong_quyen.add(A)
+    da = _bam_menu(context, f"m:giog:dong:{A}")
+    assert bot.quyen == []
+    assert da["tra_loi"] == [("Không đóng được: bot thiếu quyền Ban users ở nhóm này", True)]
+
+
+def test_menu_nhom_la_khong_lam_gi():
+    context, bot, db = _moi_truong()
+    _bam_menu(context, "m:giog:dong:-100999")
+    _bam_menu(context, "m:giog:dong:abc")
+    assert bot.quyen == []
+    da = _bam_menu(context, "m:gion1:-100999")
+    assert "không còn trong danh sách" in da["sua"][-1]
+
+
+def test_menu_cho_nhom_ra_vao_lich():
+    context, bot, db = _moi_truong()
+    _bam_menu(context, f"m:giol:{C}")
+    assert asyncio.run(B._doc_lich(db)).bo == {C}
+    da = _bam_menu(context, f"m:giol:{C}")
+    assert asyncio.run(B._doc_lich(db)).bo == set()
+    assert da["tra_loi"] == [("Nhóm này theo lịch trở lại", False)]
+
+
+def test_admin_mot_nhom_khong_xem_duoc_danh_sach():
+    context, bot, db = _moi_truong()
+    for data in ("m:gion", f"m:gion1:{C}", f"m:giog:mo:{C}", f"m:giol:{C}"):
+        da = _bam_menu(context, data, user=ADMIN, chat=C)
+        assert da["tra_loi"][-1][1] is True and da["sua"] == []
+    assert bot.quyen == [] and asyncio.run(B._doc_lich(db)).bo == set()
+
+
+def test_doi_gio_bang_nut_nhap():
+    context, bot, db = _moi_truong(None)
+    asyncio.run(db.set_setting(f"nhap:{OWNER}", f"gio:{int(time.time())}"))
+    tra_loi: list[str] = []
+
+    async def reply_html(text, **_):
+        tra_loi.append(text)
+        return SimpleNamespace(message_id=9)
+
+    msg = SimpleNamespace(text="10h 22h30", chat=SimpleNamespace(type=ChatType.PRIVATE, id=OWNER),
+                          chat_id=OWNER, message_id=8, reply_html=reply_html)
+    update = SimpleNamespace(effective_message=msg,
+                             effective_user=SimpleNamespace(id=OWNER, full_name="Chủ"))
+    asyncio.run(B.on_nhap_private(update, context))
+    lich = asyncio.run(B._doc_lich(db))
+    assert (lich.bat, lich.mo, lich.dong) == (True, (10, 0), (22, 30))
+    assert any("Giờ mở / đóng nhóm" in t for t in tra_loi), "quay lại màn hình 🕐"
+
+
+def test_lenh_dong_mo_khong_hien_cho_admin_trong_nhom():
+    nhom = {c.command for c in B._GROUP_ADMIN_CMDS}
+    assert not nhom & {"close_group", "open_group", "schedule"}
+    assert {"close_group", "open_group", "schedule"} <= {c.command for c in B._OWNER_CMDS}

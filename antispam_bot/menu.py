@@ -192,13 +192,85 @@ def man_gio(mo_ta: str, lich_bat: bool) -> tuple[str, InlineKeyboardMarkup]:
     chu = (
         f"🕐 <b>Giờ mở / đóng nhóm</b>\n\n{mo_ta}\n\n"
         "<i>Đóng = thành viên không gửi được gì (admin vẫn nhắn). "
-        "Mở = gửi tin, ảnh, video, tin nhắn video.\n"
-        "Đổi giờ: <code>/schedule 11:00 23:00</code></i>"
+        "Mở = gửi tin, ảnh, video, tin nhắn video.</i>"
     )
     return chu, InlineKeyboardMarkup([
-        [_nut("🔒 Đóng ngay", "giohoi:dong"), _nut("🔓 Mở ngay", "giohoi:mo")],
-        [_nut("⏰ Tắt lịch" if lich_bat else "⏰ Bật lịch", "giobat")],
+        [_nut("📋 Từng nhóm", "gion")],
+        [_nut("🔒 Đóng hết ngay", "giohoi:dong"), _nut("🔓 Mở hết ngay", "giohoi:mo")],
+        [_nut("⏰ Tắt lịch" if lich_bat else "⏰ Bật lịch", "giobat"),
+         _nut("✏️ Đổi giờ", "nhap:gio")],
         _ve_menu(),
+    ])
+
+
+# Mỗi trang danh sách nhóm bấy nhiêu nút. 30: hai chục nhóm vẫn gọn một trang, khỏi lật.
+NHOM_MOT_TRANG = 30
+
+
+@dataclass(frozen=True)
+class NhomGio:
+    """Một nhóm trên màn hình chọn nhóm."""
+    gid: int
+    ten: str                 # tên thô, chưa thoát HTML
+    dong: bool | None        # đang đóng? None = không đọc được (bot bị đá, mạng...)
+    theo_lich: bool
+
+
+def _dau(n: NhomGio) -> str:
+    return "❔" if n.dong is None else ("🔒" if n.dong else "🔓")
+
+
+def man_gio_ds(nhom: list[NhomGio], trang: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    """Danh sách nhóm, mỗi nhóm một nút. Bấm vào là tới màn hình của nhóm đó."""
+    so_trang = max(1, -(-len(nhom) // NHOM_MOT_TRANG))
+    trang = min(max(trang, 0), so_trang - 1)
+    dang_dong = sum(1 for n in nhom if n.dong)
+    ngoai = sum(1 for n in nhom if not n.theo_lich)
+    chu = (
+        f"📋 <b>Chọn nhóm</b> ({len(nhom)})\n"
+        f"🔓 đang mở: <b>{sum(1 for n in nhom if n.dong is False)}</b> · "
+        f"🔒 đang đóng: <b>{dang_dong}</b>"
+        + (f" · ❔ không đọc được: <b>{sum(1 for n in nhom if n.dong is None)}</b>"
+           if any(n.dong is None for n in nhom) else "")
+        + (f"\n<i>{ngoai} nhóm ghi “ngoài lịch”: bot không tự đóng/mở theo giờ.</i>"
+           if ngoai else "")
+        + "\n\nBấm một nhóm để đóng / mở riêng nhóm đó."
+    )
+    hang = []
+    for n in nhom[trang * NHOM_MOT_TRANG:(trang + 1) * NHOM_MOT_TRANG]:
+        ten = n.ten if len(n.ten) <= 32 else n.ten[:31] + "…"
+        hang.append([_nut(f"{_dau(n)} {ten}" + ("" if n.theo_lich else " · ngoài lịch"),
+                          f"gion1:{n.gid}")])
+    if so_trang > 1:
+        lat = []
+        if trang > 0:
+            lat.append(_nut("◀️ Trước", f"gion:{trang - 1}"))
+        lat.append(_nut(f"{trang + 1}/{so_trang}", f"gion:{trang}"))
+        if trang < so_trang - 1:
+            lat.append(_nut("Sau ▶️", f"gion:{trang + 1}"))
+        hang.append(lat)
+    hang.append([_nut("🔄 Làm mới", f"gion:{trang}"), _nut("◀️ Giờ mở/đóng", "gio")])
+    return chu, InlineKeyboardMarkup(hang)
+
+
+def man_gio_nhom(n: NhomGio) -> tuple[str, InlineKeyboardMarkup]:
+    """Một nhóm: trạng thái, đóng / mở riêng, cho theo lịch hay không."""
+    trang_thai = ("❔ không đọc được trạng thái (bot còn trong nhóm không?)" if n.dong is None
+                  else "🔒 <b>đang đóng</b>" if n.dong else "🔓 <b>đang mở</b>")
+    lich = ("⏰ Theo lịch: bot tự đóng/mở nhóm này theo giờ" if n.theo_lich
+            else "⏰ <b>Ngoài lịch</b>: bot không tự đóng/mở nhóm này")
+    chu = (f"👥 <b>{html.escape(n.ten)}</b>\n<code>{n.gid}</code>\n\n"
+           f"{trang_thai}\n{lich}")
+    # Nút chính là việc NGƯỢC với trạng thái hiện tại; không rõ trạng thái thì hiện cả hai.
+    viec = []
+    if n.dong is not True:
+        viec.append(_nut("🔒 Đóng nhóm này", f"giog:dong:{n.gid}"))
+    if n.dong is not False:
+        viec.append(_nut("🔓 Mở nhóm này", f"giog:mo:{n.gid}"))
+    return chu, InlineKeyboardMarkup([
+        viec,
+        [_nut("✅ Theo lịch" if n.theo_lich else "⬜ Theo lịch", f"giol:{n.gid}")],
+        [_nut("◀️ Danh sách nhóm", "gion"), *_ve_menu()],
     ])
 
 
@@ -236,6 +308,7 @@ NHAP: dict[str, CachNhap] = {
     "delat":   CachNhap("Gửi <b>@username</b> cần bỏ khỏi danh sách cho phép.", "/delete_username", "link"),
     "phone":   CachNhap("Gửi <b>số điện thoại</b> được phép xuất hiện.", "/add_phone", "link"),
     "block":   CachNhap("Gửi <b>ID hoặc @username</b> cần chặn cứng ở mọi nhóm.", "/block_user", "main"),
+    "gio":     CachNhap("Gửi <b>giờ mở và giờ đóng</b> nhóm, cách nhau bằng dấu cách.\nVD: <code>11:00 23:00</code>", "/schedule", "gio"),
 }
 
 
