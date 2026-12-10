@@ -55,8 +55,8 @@ from telegram.ext import (
 )
 
 from . import (
-    anhhash, captcha, control, log_channels, menu, ngucanh, ocr, presets, qrscan, raivai,
-    trunglap, tuhoc, vantay,
+    anhhash, captcha, control, group_hours, log_channels, menu, ngucanh, ocr, presets, qrscan,
+    raivai, trunglap, tuhoc, vantay,
 )
 from .config import VALID_ACTIONS, Config
 from .detector import MessageFacts, Verdict, analyse
@@ -835,6 +835,29 @@ async def _report(
     await _send_log(context, kind, body, photo=photo, video=video)
 
 
+async def _thu_lai_mot_lan(goi):
+    """Gọi Telegram; bị bắt đợi hoặc mạng chập chờn thì đợi rồi thử lại MỘT lần.
+
+    Làm việc với 20+ nhóm cùng lúc thì Telegram có thể bắt đợi vài giây, mạng
+    VN cũng hay đứt. Hai lỗi đó là tạm thời. goi: hàm không đối số trả về
+    coroutine (gọi lại được lần hai). Chỉ dùng cho thao tác làm lại vô hại.
+    """
+    try:
+        return await goi()
+    except RetryAfter as exc:
+        cho = exc.retry_after
+        giay = cho.total_seconds() if isinstance(cho, timedelta) else float(cho)
+        await asyncio.sleep(min(giay, 30) + 0.5)
+        return await goi()
+    except NetworkError as exc:
+        # BadRequest là lớp con của NetworkError trong thư viện, nhưng là
+        # lỗi vĩnh viễn (sai ID, không phải thành viên...) - thử lại vô ích.
+        if isinstance(exc, BadRequest):
+            raise
+        await asyncio.sleep(2)
+        return await goi()
+
+
 async def _ban_moi_nhom(
     context: ContextTypes.DEFAULT_TYPE, uid: int, nhom_goc: int, ten: str,
     *, chi_moi_ra: bool = False,
@@ -862,23 +885,10 @@ async def _ban_moi_nhom(
     gioi_han = asyncio.Semaphore(5)
 
     async def ban(gid: int) -> None:
-        # Đuổi 20+ nhóm cùng lúc thì Telegram có thể bắt đợi vài giây, mạng
-        # VN cũng hay đứt. Hai lỗi đó là tạm thời: đợi rồi thử lại MỘT lần.
         # Ban lại người đã ban là vô hại nên thử lại không sợ trùng.
-        try:
-            await context.bot.ban_chat_member(gid, uid, revoke_messages=True)
-        except RetryAfter as exc:
-            cho = exc.retry_after
-            giay = cho.total_seconds() if isinstance(cho, timedelta) else float(cho)
-            await asyncio.sleep(min(giay, 30) + 0.5)
-            await context.bot.ban_chat_member(gid, uid, revoke_messages=True)
-        except NetworkError as exc:
-            # BadRequest là lớp con của NetworkError trong thư viện, nhưng là
-            # lỗi vĩnh viễn (sai ID, không phải thành viên...) - thử lại vô ích.
-            if isinstance(exc, BadRequest):
-                raise
-            await asyncio.sleep(2)
-            await context.bot.ban_chat_member(gid, uid, revoke_messages=True)
+        await _thu_lai_mot_lan(
+            lambda: context.bot.ban_chat_member(gid, uid, revoke_messages=True)
+        )
 
     async def duoi(gid: int) -> None:
         async with gioi_han:
@@ -1714,6 +1724,12 @@ async def _quyen_mac_dinh(chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> C
         return hit[1]
     chat = await context.bot.get_chat(chat_id)
     quyen = chat.permissions or ChatPermissions.all_permissions()
+    if group_hours.is_closed(quyen):
+        # Nhóm đang đóng (theo giờ hay admin tự đóng): trả quyền lúc MỞ. Trả
+        # đúng quyền hiện tại là khoá người qua captcha ban đêm luôn cả khi
+        # sáng nhóm mở lại. Nhóm còn đóng thì họ vẫn chưa nhắn được: quyền
+        # riêng của một người không vượt được quyền chung của nhóm.
+        quyen = group_hours.OPEN
     cache[chat_id] = (time.time(), quyen)
     return quyen
 
@@ -3550,6 +3566,11 @@ async def _man_hinh(man: str, context: ContextTypes.DEFAULT_TYPE, la_owner: bool
     if man == "ban":
         return menu.man_van_ban(await _bans_text(context))
 
+    if man == "gio":
+        lich = await _doc_lich(db)
+        so = len(lich.nhom(await _managed_groups(context)))
+        return menu.man_gio(group_hours.mo_ta(lich, so, await db.get_setting("gio:cuoi")), lich.bat)
+
     return menu.man_van_ban("Màn hình không tồn tại.")
 
 
@@ -3607,6 +3628,11 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     man, _, tham = data.partition(":")
     bao = ""
 
+    # Đóng/mở nhóm đụng tới MỌI nhóm: admin của riêng một nhóm không được bấm.
+    if man in ("giohoi", "giolam", "giobat") and not (la_owner or await db.is_bot_admin(user.id)):
+        await q.answer("Chỉ owner hoặc bot admin mới đóng/mở được mọi nhóm.", show_alert=True)
+        return
+
     # --- Hành động: làm rồi chọn màn hình để vẽ lại ---
     if man == "pause":
         await control.pause(db, int(tham or 30)); bao = f"Đã ngưng {tham} phút"; man = "main"
@@ -3658,6 +3684,25 @@ async def on_menu_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         _invalidate_rules(context)
         await db.tha_noi_dung_cua(set(moi))
         bao = f"Đã thêm {len(moi)} acc làm seeding"; man = "seed"
+    elif man == "giohoi" and tham in group_hours.TEN:
+        lich = await _doc_lich(db)
+        chu, kb = menu.man_gio_xac_nhan(tham, len(lich.nhom(await _managed_groups(context))))
+        await q.answer()
+        with contextlib.suppress(TelegramError):
+            await q.edit_message_text(chu, parse_mode="HTML", reply_markup=kb)
+        return
+    elif man == "giolam" and tham in group_hours.TEN:
+        kq = await _gio_lam(context, tham, None,
+                            f"bấm từ menu bởi {html.escape(user.full_name or str(user.id))}")
+        with contextlib.suppress(TelegramError):
+            await q.message.reply_html(kq)
+        bao = f"Xong: {group_hours.TEN[tham]} nhóm"; man = "gio"
+    elif man == "giobat":
+        lich = await _doc_lich(db)
+        lich.bat = not lich.bat
+        await _luu_lich(db, lich)
+        _gio_len_lich(context.job_queue, lich)
+        bao = "Đã bật lịch" if lich.bat else "Đã tắt lịch"; man = "gio"
     elif man == "hocxoa":
         n = await db.xoa_phan_hoi(None); bao = f"Đã xoá {n} mục"; man = "hoc"
     elif man == "scan":
@@ -4736,6 +4781,350 @@ async def on_forward_private(update: Update, context: ContextTypes.DEFAULT_TYPE)
         log.warning("Không trả lời được tin chuyển tiếp: %s", exc)
 
 
+# ---------------------------------------------------------------------------
+# Giờ mở / đóng nhóm (xem group_hours.py)
+# ---------------------------------------------------------------------------
+
+_GIO_KHOA = ("gio:on", "gio:mo", "gio:dong", "gio:bo")
+
+
+async def _doc_lich(db: Storage) -> group_hours.Lich:
+    return group_hours.Lich.tu_cai_dat({k: await db.get_setting(k) for k in _GIO_KHOA})
+
+
+async def _luu_lich(db: Storage, lich: group_hours.Lich) -> None:
+    for k, v in lich.ra_cai_dat().items():
+        await db.set_setting(k, v)
+
+
+def _gio_len_lich(job_queue, lich: group_hours.Lich) -> None:
+    """Đặt (lại) hai job hằng ngày theo lịch. Gọi lúc khởi động và mỗi lần đổi lịch."""
+    if job_queue is None:
+        return
+    for viec, hm in ((group_hours.MO, lich.mo), (group_hours.DONG, lich.dong)):
+        for job in job_queue.get_jobs_by_name(f"gio:{viec}"):
+            job.schedule_removal()
+        if lich.bat:
+            job_queue.run_daily(
+                _gio_den, group_hours.as_time(hm), data=viec, name=f"gio:{viec}"
+            )
+
+
+async def _doi_quyen(
+    context: ContextTypes.DEFAULT_TYPE, viec: str, nhom: list[int],
+) -> tuple[list[int], list[tuple[int, str]]]:
+    """Đặt quyền thành viên (đóng/mở) cho từng nhóm. Trả về (xong, [(nhóm, lỗi)])."""
+    quyen = group_hours.QUYEN[viec]
+    cache = context.application.bot_data.setdefault("quyen_nhom", {})
+    gioi_han = asyncio.Semaphore(5)
+    xong: list[int] = []
+    loi: list[tuple[int, str]] = []
+
+    async def doi(gid: int) -> None:
+        async with gioi_han:
+            try:
+                # Đặt lại đúng quyền đang có là vô hại, thử lại không sợ trùng.
+                # Quyền tách riêng từng loại: không thì Telegram tự suy "gửi
+                # ảnh" ra cả nhạc, file... - mở ra nhiều hơn nhóm muốn.
+                await _thu_lai_mot_lan(lambda: context.bot.set_chat_permissions(
+                    gid, quyen, use_independent_chat_permissions=True,
+                ))
+            except TelegramError as exc:
+                # "Chat_not_modified": nhóm vốn đã đúng trạng thái đó - coi là xong.
+                if "not modified" not in str(exc).lower().replace("_", " "):
+                    loi.append((gid, str(exc)))
+                    log.warning("Không %s được nhóm %s: %s", group_hours.TEN[viec], gid, exc)
+                    return
+            # Captcha trả quyền theo bản lưu tạm này - phải đọc lại.
+            cache.pop(gid, None)
+            xong.append(gid)
+
+    await asyncio.gather(*(doi(g) for g in nhom))
+    return xong, loi
+
+
+async def _gio_lam(
+    context: ContextTypes.DEFAULT_TYPE, viec: str, nhom: list[int] | None, boi: str,
+) -> str:
+    """Đóng/mở thật, ghi bot logs, trả về câu báo kết quả.
+
+    nhom=None: mọi nhóm theo lịch.
+    """
+    db = _db(context)
+    if nhom is None:
+        nhom = (await _doc_lich(db)).nhom(await _managed_groups(context))
+    if not nhom:
+        return f"Không có nhóm nào để {group_hours.TEN[viec]}."
+    xong, loi = await _doi_quyen(context, viec, nhom)
+    chi_tiet = [
+        (f"{await _ten_nhom(g, context)} (<code>{g}</code>)", log_channels.ban_error_hint(e))
+        for g, e in loi[:10]
+    ] + [(f"<code>{g}</code>", log_channels.ban_error_hint(e)) for g, e in loi[10:]]
+    chu = group_hours.ket_qua(viec, xong=len(xong), loi=chi_tiet, boi=boi)
+    if xong:
+        await db.set_setting("gio:cuoi", f"{viec}:{int(time.time())}")
+    log.info("%s %d/%d nhóm (%s)", group_hours.TEN[viec].capitalize(), len(xong), len(nhom), boi)
+    await _send_log(context, log_channels.BOT, chu)
+    return chu
+
+
+async def _gio_chot(context: ContextTypes.DEFAULT_TYPE, viec: str, ts: int) -> str | None:
+    """Giành quyền xử lý câu hỏi (viec, ts). None = được làm; không thì lý do từ chối.
+
+    Hai owner bấm cùng lúc, hay owner bấm đúng lúc hết 10 phút chờ: chỉ một
+    bên được làm. Lưu cả vào DB để bot khởi động lại giữa chừng vẫn nhớ câu
+    hỏi nào đã xử lý, nút nào đã cũ.
+    """
+    dang = context.application.bot_data.setdefault("gio_dang", set())
+    if (viec, ts) in dang:
+        return "Đã xử lý rồi."
+    dang.add((viec, ts))   # giành chỗ TRƯỚC mọi lệnh await
+    db = _db(context)
+    if await db.get_setting(f"gio:xong:{viec}") == str(ts):
+        return "Đã xử lý rồi."
+    moi_nhat = await db.get_setting(f"gio:hoi:{viec}")
+    if (moi_nhat and moi_nhat != str(ts)) or time.time() - ts > group_hours.NUT_HET_HAN:
+        return "Câu hỏi này đã cũ."
+    await db.set_setting(f"gio:xong:{viec}", str(ts))
+    return None
+
+
+async def _gio_sua_cau_hoi(context: ContextTypes.DEFAULT_TYPE, viec: str, chu: str) -> None:
+    """Thay câu hỏi (ở mọi owner) bằng kết quả, bỏ nút - để không ai bấm lại."""
+    for chat_id, mid in context.application.bot_data.get("gio_tin", {}).pop(viec, []):
+        with contextlib.suppress(TelegramError):
+            await context.bot.edit_message_text(
+                chu, chat_id=chat_id, message_id=mid, parse_mode="HTML", reply_markup=None,
+            )
+
+
+async def _gio_den(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Job hằng ngày: đến giờ thì hỏi owner, chờ CHO_PHUT phút."""
+    viec = context.job.data
+    cfg, db = _cfg(context), _db(context)
+    lich = await _doc_lich(db)
+    if not lich.bat:
+        return
+    nhom = lich.nhom(await _managed_groups(context))
+    if not nhom:
+        return
+    ts = int(time.time())
+    await db.set_setting(f"gio:hoi:{viec}", str(ts))
+    tu_lam = await control.get_flag(db, cfg, "lich_tu_lam")
+    gio = lich.dong if viec == group_hours.DONG else lich.mo
+    chu = group_hours.cau_hoi(viec, gio, len(nhom), tu_lam)
+    kb = group_hours.ban_phim_hoi(viec, ts)
+
+    tin: list[tuple[int, int]] = []
+    for uid in sorted(cfg.owner_ids):
+        try:
+            m = await context.bot.send_message(uid, chu, parse_mode="HTML", reply_markup=kb)
+            tin.append((uid, m.message_id))
+        except TelegramError as exc:
+            log.warning("Không nhắn được owner %s để hỏi %s nhóm: %s",
+                        uid, group_hours.TEN[viec], exc)
+    if not tin:
+        # Owner chưa bấm Start với bot thì không nhắn riêng được: hỏi ở bot logs.
+        kenh = log_channels.channel_for(cfg, log_channels.BOT)
+        if kenh:
+            with contextlib.suppress(TelegramError):
+                m = await context.bot.send_message(kenh, chu, parse_mode="HTML", reply_markup=kb)
+                tin.append((kenh, m.message_id))
+    context.application.bot_data.setdefault("gio_tin", {})[viec] = tin
+
+    if context.job_queue:
+        context.job_queue.run_once(
+            _gio_het_cho, group_hours.CHO_PHUT * 60, data=(viec, ts), name=f"gio:cho:{viec}",
+        )
+
+
+async def _gio_het_cho(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Hết giờ chờ mà chưa ai bấm: tự làm, hoặc giữ nguyên nếu đã tắt công tắc."""
+    viec, ts = context.job.data
+    if await _gio_chot(context, viec, ts) is not None:
+        return
+    db, cfg = _db(context), _cfg(context)
+    if await control.get_flag(db, cfg, "lich_tu_lam"):
+        chu = await _gio_lam(
+            context, viec, None, f"tự động, không ai bấm sau {group_hours.CHO_PHUT} phút"
+        )
+    else:
+        chu = group_hours.bo_qua(viec, f"không ai bấm sau {group_hours.CHO_PHUT} phút")
+        await _send_log(context, log_channels.BOT, chu)
+    await _gio_sua_cau_hoi(context, viec, chu)
+
+
+async def on_gio_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Nút trên câu hỏi lúc đến giờ: làm ngay / bỏ qua lần này."""
+    q = update.callback_query
+    if q is None:
+        return
+    cfg, db = _cfg(context), _db(context)
+    user = q.from_user
+    if not (user.id in cfg.owner_ids or await db.is_bot_admin(user.id)):
+        await q.answer("Chỉ owner hoặc bot admin mới bấm được.", show_alert=True)
+        return
+    nut = group_hours.doc_nut(q.data or "")
+    if nut is None:
+        await q.answer()
+        return
+    lam, viec, ts = nut
+    tu_choi = await _gio_chot(context, viec, ts)
+    if tu_choi:
+        await q.answer(tu_choi, show_alert=True)
+        with contextlib.suppress(TelegramError):
+            await q.edit_message_reply_markup(reply_markup=None)
+        return
+
+    boi = f"bấm bởi {html.escape(user.full_name or str(user.id))}"
+    if lam:
+        await q.answer(f"Đang {group_hours.TEN[viec]}…")
+        chu = await _gio_lam(context, viec, None, boi)
+    else:
+        await q.answer("Đã bỏ qua lần này")
+        chu = group_hours.bo_qua(viec, boi)
+        await _send_log(context, log_channels.BOT, chu)
+    # Bot khởi động lại giữa chừng thì không còn nhớ các tin hỏi; ít nhất sửa tin vừa bấm.
+    tin = context.application.bot_data.setdefault("gio_tin", {}).setdefault(viec, [])
+    if q.message and (q.message.chat_id, q.message.message_id) not in tin:
+        tin.append((q.message.chat_id, q.message.message_id))
+    await _gio_sua_cau_hoi(context, viec, chu)
+
+
+async def _cmd_dong_mo(update: Update, context: ContextTypes.DEFAULT_TYPE, viec: str) -> None:
+    """/close_group, /open_group: trong nhóm = nhóm đó; nhắn riêng = mọi nhóm theo
+    lịch, hoặc các chat_id ghi sau lệnh."""
+    if not await _require_admin(update, context):
+        return
+    msg, user, db = update.effective_message, update.effective_user, _db(context)
+    lenh = "/close_group" if viec == group_hours.DONG else "/open_group"
+    quan_ly = await _managed_groups(context)
+    ghi_chu = ""
+    ca_lich = False
+    if msg.chat.type != ChatType.PRIVATE:
+        nhom = [msg.chat_id]
+    elif context.args:
+        nhom, sai = [], []
+        for a in context.args:
+            try:
+                gid = int(a.strip().rstrip(","))
+            except ValueError:
+                sai.append(a)
+                continue
+            (nhom if gid in quan_ly else sai).append(gid)
+        if sai:
+            await _quiet_reply(
+                update, context,
+                "Không phải nhóm bot đang quản lý: "
+                + ", ".join(f"<code>{html.escape(str(x))}</code>" for x in sai)
+                + "\nXem chat_id các nhóm bằng /set_group.",
+            )
+            return
+    else:
+        lich = await _doc_lich(db)
+        nhom = lich.nhom(quan_ly)
+        ca_lich = True
+        so_bo = len([g for g in quan_ly if g in lich.bo])
+        if so_bo:
+            ghi_chu = (f"\n<i>Bỏ qua {so_bo} nhóm không theo lịch — muốn đụng tới thì "
+                       f"ghi chat_id: <code>{lenh} -100...</code></i>")
+    chu = await _gio_lam(
+        context, viec, nhom, f"lệnh tay của {html.escape(user.full_name or str(user.id))}"
+    )
+    if ca_lich:
+        # Đang có câu hỏi cùng việc chờ trả lời thì coi như đã trả lời luôn.
+        hoi = await db.get_setting(f"gio:hoi:{viec}")
+        if hoi and hoi.isdigit() and await _gio_chot(context, viec, int(hoi)) is None:
+            await _gio_sua_cau_hoi(context, viec, chu)
+    await _quiet_reply(update, context, chu + ghi_chu)
+
+
+async def cmd_close_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _cmd_dong_mo(update, context, group_hours.DONG)
+
+
+async def cmd_open_group(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _cmd_dong_mo(update, context, group_hours.MO)
+
+
+_LICH_HUONG_DAN = (
+    "<code>/schedule 11:00 23:00</code> — mở 11:00, đóng 23:00 mỗi ngày (bật lịch)\n"
+    "<code>/schedule off</code> · <code>/schedule on</code> — tắt / bật lịch\n"
+    "<code>/schedule off -100...</code> — nhóm đó không theo lịch "
+    "(hoặc gõ <code>/schedule off</code> ngay trong nhóm)\n"
+    "/close_group · /open_group — đóng / mở ngay, không cần chờ giờ"
+)
+
+_TAT = ("off", "tat", "tắt", "0")
+_BAT = ("on", "bat", "bật", "1")
+
+
+async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/schedule — xem / đặt giờ mở và đóng nhóm."""
+    if not await _require_admin(update, context):
+        return
+    msg, db = update.effective_message, _db(context)
+    lich = await _doc_lich(db)
+    quan_ly = await _managed_groups(context)
+    args = [a.strip().lower() for a in (context.args or []) if a.strip()]
+
+    async def xong(dau: str, them: str = "") -> None:
+        chu = group_hours.mo_ta(lich, len(lich.nhom(quan_ly)), await db.get_setting("gio:cuoi"))
+        await _quiet_reply(update, context, "\n\n".join(x for x in (dau, chu, them) if x))
+
+    if msg.chat.type != ChatType.PRIVATE:
+        # Trong nhóm: chỉ chọn nhóm này có theo lịch hay không. Giờ giấc là
+        # chung cho mọi nhóm, đổi ở chat riêng.
+        gid = msg.chat_id
+        if args and args[0] in _TAT:
+            lich.bo.add(gid)
+            await _luu_lich(db, lich)
+            await xong("Nhóm này <b>không</b> theo lịch nữa: bot không tự đóng/mở nó.")
+        elif args and args[0] in _BAT:
+            lich.bo.discard(gid)
+            await _luu_lich(db, lich)
+            await xong("Nhóm này theo lịch trở lại.")
+        else:
+            theo = "theo lịch" if gid not in lich.bo else "<b>không</b> theo lịch"
+            await xong(f"Nhóm này: {theo}. <code>/schedule off</code> / "
+                       f"<code>/schedule on</code> để đổi.")
+        return
+
+    if not args:
+        await xong("", _LICH_HUONG_DAN)
+        return
+
+    if args[0] in _TAT + _BAT:
+        bat = args[0] in _BAT
+        ids = []
+        for a in args[1:]:
+            try:
+                ids.append(int(a.rstrip(",")))
+            except ValueError:
+                pass
+        if ids:
+            for gid in ids:
+                (lich.bo.discard if bat else lich.bo.add)(gid)
+            await _luu_lich(db, lich)
+            await xong(f"{len(ids)} nhóm {'theo lịch trở lại' if bat else 'không theo lịch nữa'}.")
+            return
+        lich.bat = bat
+        await _luu_lich(db, lich)
+        _gio_len_lich(context.job_queue, lich)
+        await xong("⏰ Đã <b>bật</b> lịch." if bat else "Đã <b>tắt</b> lịch: bot không tự hỏi đóng/mở nữa.")
+        return
+
+    mo = group_hours.parse_time(args[0])
+    dong = group_hours.parse_time(args[1]) if len(args) > 1 else None
+    if mo is None or dong is None or mo == dong:
+        await _quiet_reply(update, context, "Không hiểu giờ. Ví dụ:\n" + _LICH_HUONG_DAN)
+        return
+    lich.mo, lich.dong, lich.bat = mo, dong, True
+    await _luu_lich(db, lich)
+    _gio_len_lich(context.job_queue, lich)
+    await xong("⏰ Đã đặt lịch. Đến giờ bot nhắn riêng hỏi owner trước khi đóng/mở.")
+
+
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/help — hướng dẫn và danh sách đủ mọi lệnh. Menu nút bấm vẫn là đường chính."""
     if not await _require_admin(update, context):
@@ -4762,6 +5151,13 @@ _HELP_TEXT = """📖 <b>Hướng dẫn</b>
 /manual_bans — admin đã tự tay xoá những ai
 Admin ban/xoá ai ngay trong Telegram thì bot cũng tự xoá người đó ở mọi nhóm
 (công tắc “Admin xoá tay là xoá ở mọi nhóm” trong ⚙️)
+
+<b>Giờ mở / đóng nhóm</b>
+/schedule 11:00 23:00 — mỗi ngày mở 11:00, đóng 23:00. Đến giờ bot nhắn riêng
+hỏi owner; không ai bấm sau 10 phút thì tự làm (công tắc trong ⚙️)
+/schedule off · /schedule on — tắt / bật lịch; gõ trong một nhóm = chỉ nhóm đó
+/close_group · /open_group — đóng / mở ngay. Đóng = tắt hết quyền thành viên;
+mở = gửi tin, ảnh, video, tin nhắn video
 
 <b>Khi ban oan</b>
 /undo — gỡ lượt ban vừa rồi (bot ghi nhớ, tự tắt luật hay bắt sai)
@@ -4887,6 +5283,9 @@ _OWNER_CMDS = [
     BotCommand("unban", "🔓 Gỡ chặn theo ID"),
     BotCommand("ban", "🔨 Xoá một người khỏi mọi nhóm (id/@/reply)"),
     BotCommand("manual_bans", "👮 Admin đã xoá tay những ai"),
+    BotCommand("close_group", "🔒 Đóng nhóm ngay"),
+    BotCommand("open_group", "🔓 Mở nhóm ngay"),
+    BotCommand("schedule", "⏰ Giờ mở/đóng nhóm mỗi ngày"),
     BotCommand("trust", "🤝 Tin cậy hoàn toàn (reply/ID)"),
     BotCommand("allow_content", "✅ Tha nội dung hay đăng lại (reply)"),
     BotCommand("add_word", "🚫 Cấm cụm từ"),
@@ -4916,6 +5315,9 @@ _GROUP_ADMIN_CMDS = [
     BotCommand("who", "Acc này được đối xử ra sao? (id/@/reply)"),
     BotCommand("undo", "Gỡ lượt ban vừa rồi"),
     BotCommand("ban", "Xoá khỏi mọi nhóm (reply/ID)"),
+    BotCommand("close_group", "Đóng nhóm này ngay"),
+    BotCommand("open_group", "Mở nhóm này ngay"),
+    BotCommand("schedule", "Nhóm này có theo giờ mở/đóng không"),
     BotCommand("add_word", "Cấm cụm từ ở nhóm này"),
     BotCommand("add_user", "Thêm acc seeding (reply/ID)"),
     BotCommand("add_link", "Cho phép domain ở nhóm này"),
@@ -5221,6 +5623,11 @@ async def _post_init(app: Application) -> None:
         # Sao lưu: whitelist, acc seeding, từ cấm, bộ nhớ chiến dịch đều nằm
         # trong một file SQLite. Mất nó là dựng lại từ đầu.
         app.job_queue.run_repeating(_sao_luu, interval=86400, first=600)
+        lich = await _doc_lich(db)
+        _gio_len_lich(app.job_queue, lich)
+        if lich.bat:
+            log.info("Giờ mở/đóng nhóm: mở %s, đóng %s (giờ VN)",
+                     group_hours.fmt(lich.mo), group_hours.fmt(lich.dong))
 
     # Câu cuối cùng, in SAU khi mọi thứ đã sẵn sàng. Trước đây câu này in
     # trước lúc kết nối nên không nói lên điều gì - bot có thể vẫn đang loay
@@ -5342,6 +5749,11 @@ def build_application(cfg: Config) -> Application:
     # Admin xoá tay -> manual logs
     app.add_handler(CommandHandler("ban", cmd_ban))
     app.add_handler(CommandHandler("manual_bans", cmd_manual_bans))
+    # Giờ mở / đóng nhóm
+    app.add_handler(CommandHandler("close_group", cmd_close_group))
+    app.add_handler(CommandHandler("open_group", cmd_open_group))
+    app.add_handler(CommandHandler("schedule", cmd_schedule))
+    app.add_handler(CallbackQueryHandler(on_gio_button, pattern=r"^gio:"))
     # Acc seeding
     app.add_handler(CommandHandler("add_user", cmd_adduser))
     app.add_handler(CommandHandler("delete_user", cmd_deluser))

@@ -78,6 +78,7 @@ CONG_TAC = {
     "captcha_tu_dong": "Tự bật captcha khi vào dồn dập",
     "chong_trung": "Xoá ảnh/video đăng lại",
     "chong_trung_bao": "Báo trong nhóm khi xoá ảnh/video trùng",
+    "lich_tu_lam": "Lịch đóng/mở: không ai bấm thì tự làm",
 }
 
 

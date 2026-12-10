@@ -89,6 +89,7 @@ def man_chinh(tt: TomTat, la_owner: bool) -> tuple[str, InlineKeyboardMarkup]:
         [_nut("🔗 Link & @", "link"), _nut("⚙️ Công tắc", "ct")],
         [_nut("📡 Chiến dịch", "cd"), _nut("🧠 Đã học", "hoc")],
         [_nut("📋 Ban gần đây", "ban"), _nut("↩️ Gỡ ban vừa rồi", "undo")],
+        [_nut("🕐 Giờ mở/đóng nhóm", "gio")],
         hang_nhanh,
         hang_che_do,
         [_nut("📊 Trạng thái chi tiết", "tt"), _nut("📖 Hướng dẫn", "hd")],
@@ -181,6 +182,36 @@ def man_cong_tac(co: dict[str, bool], nhan: dict[str, str]) -> tuple[str, Inline
     hang = [[_nut(f"{'✅' if co[t] else '⬜'}  {nhan[t]}", f"cong:{t}")] for t in nhan]
     hang.append(_ve_menu())
     return chu, InlineKeyboardMarkup(hang)
+
+
+# --------------------------------------------------------------------------
+# Giờ mở / đóng nhóm
+# --------------------------------------------------------------------------
+
+def man_gio(mo_ta: str, lich_bat: bool) -> tuple[str, InlineKeyboardMarkup]:
+    chu = (
+        f"🕐 <b>Giờ mở / đóng nhóm</b>\n\n{mo_ta}\n\n"
+        "<i>Đóng = thành viên không gửi được gì (admin vẫn nhắn). "
+        "Mở = gửi tin, ảnh, video, tin nhắn video.\n"
+        "Đổi giờ: <code>/schedule 11:00 23:00</code></i>"
+    )
+    return chu, InlineKeyboardMarkup([
+        [_nut("🔒 Đóng ngay", "giohoi:dong"), _nut("🔓 Mở ngay", "giohoi:mo")],
+        [_nut("⏰ Tắt lịch" if lich_bat else "⏰ Bật lịch", "giobat")],
+        _ve_menu(),
+    ])
+
+
+def man_gio_xac_nhan(viec: str, so_nhom: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Hỏi lại trước khi đóng/mở hàng loạt - một cái chạm nhầm là cả chục nhóm."""
+    ten = "Đóng" if viec == "dong" else "Mở"
+    icon = "🔒" if viec == "dong" else "🔓"
+    return (
+        f"{icon} <b>{ten} {so_nhom} nhóm ngay bây giờ?</b>",
+        InlineKeyboardMarkup([
+            [_nut(f"✅ {ten} {so_nhom} nhóm", f"giolam:{viec}"), _nut("◀️ Thôi", "gio")],
+        ]),
+    )
 
 
 # --------------------------------------------------------------------------
