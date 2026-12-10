@@ -198,8 +198,8 @@ class Config:
     # Admin tự tay xoá (ban/kick) ai ở một nhóm thì bot lấy ID người đó và
     # xoá luôn ở mọi nhóm đang quản lý, ghi vào manual logs.
     ban_tay_moi_nhom: bool = True
-    # Lịch đóng/mở nhóm (xem group_hours.py): đến giờ bot hỏi owner, không ai
-    # bấm sau 10 phút thì tự làm. Tắt đi thì không ai bấm là giữ nguyên.
+    # Lịch đóng/mở nhóm (xem group_hours.py): trước giờ 10 phút bot hỏi owner,
+    # đúng giờ mà không ai bấm thì tự làm. Tắt đi thì phải bấm ✅ mới làm.
     lich_tu_lam: bool = True
 
     # Phanh tự động: ban quá nhiều trong thời gian ngắn thường là dấu hiệu một

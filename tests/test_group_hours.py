@@ -13,10 +13,11 @@ Ca quan trọng:
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -81,21 +82,30 @@ def test_lich_luu_va_doc_lai():
     assert G.Lich.tu_cai_dat({"gio:mo": "xx", "gio:bo": "a,,"}) == G.Lich()
 
 
-def test_lan_toi():
+def test_lan_toi_va_gio_hoi():
     lich = G.Lich(bat=True, mo=(11, 0), dong=(23, 0))
     t = datetime(2026, 12, 10, 12, 0, tzinfo=G.TZ)
     assert lich.ke_tiep(t) == ("dong", t.replace(hour=23))
     t = datetime(2026, 12, 10, 23, 30, tzinfo=G.TZ)
     assert lich.ke_tiep(t) == ("mo", datetime(2026, 12, 11, 11, 0, tzinfo=G.TZ))
+    # Đúng phút đó thì là lần ngày mai, không phải "bây giờ".
+    assert G.lan_toi((23, 0), datetime(2026, 12, 10, 23, 0, tzinfo=G.TZ)).day == 11
+    # Hỏi trước 10 phút, kể cả khi vắt qua nửa đêm.
+    assert G.gio_hoi((23, 0)) == (22, 50) and G.gio_hoi((11, 0)) == (10, 50)
+    assert G.gio_hoi((0, 5)) == (23, 55) and G.gio_hoi((7, 10)) == (7, 0)
 
 
 def test_nut_bam():
-    assert G.doc_nut(G.ma_nut(True, "dong", 123)) == (True, "dong", 123)
-    assert G.doc_nut(G.ma_nut(False, "mo", 9)) == (False, "mo", 9)
-    for xau in ("gio:lam:xxx:1", "gio:lam:dong:abc", "p:lam:dong:1", "gio:lam:dong", ""):
+    for hanh in (G.LAM, G.HEN, G.BO):
+        assert G.doc_nut(G.ma_nut(hanh, "dong", 123)) == (hanh, "dong", 123)
+    for xau in ("gio:lam:xxx:1", "gio:lam:dong:abc", "p:lam:dong:1", "gio:lam:dong",
+                "gio:xoa:dong:1", ""):
         assert G.doc_nut(xau) is None
-    assert all(len(n.callback_data) <= 64
-               for n in G.ban_phim_hoi("dong", int(time.time())).inline_keyboard[0])
+    kb = G.ban_phim_hoi("dong", (23, 0), int(time.time()))
+    nut = [b for hang in kb.inline_keyboard for b in hang]
+    assert [b.text for b in nut] == ["✅ Đồng ý, 23:00 đóng", "✋ Không đóng hôm nay",
+                                     "🔒 Đóng ngay bây giờ"]
+    assert all(len(b.callback_data) <= 64 for b in nut)
 
 
 # --- Đầu-cuối với bot giả ---------------------------------------------------
@@ -107,6 +117,7 @@ class _Bot:
         self.quyen: list[tuple[int, ChatPermissions, bool]] = []
         self.gui: list[tuple[int, str, object]] = []
         self.sua: list[tuple[int, int, str]] = []
+        self.sua_nut: list[object] = []
         self.loi_gui: set[int] = set()
         self.loi_quyen: dict[int, list[Exception]] = {}
         self.nhom_quyen: dict[int, ChatPermissions] = {}
@@ -127,8 +138,9 @@ class _Bot:
         self.gui.append((chat_id, text, reply_markup))
         return SimpleNamespace(message_id=self._mid)
 
-    async def edit_message_text(self, text, chat_id=None, message_id=None, **_):
+    async def edit_message_text(self, text, chat_id=None, message_id=None, reply_markup=None, **_):
         self.sua.append((chat_id, message_id, text))
+        self.sua_nut.append(reply_markup)
 
     async def get_chat(self, chat_id):
         return SimpleNamespace(title=f"Nhóm {chat_id}",
@@ -138,29 +150,85 @@ class _Bot:
         return [SimpleNamespace(user=SimpleNamespace(id=ADMIN, username=None))]
 
 
-def _moi_truong(lich: G.Lich | None = G.Lich(bat=True), **cfg_kw):
+class _Job:
+    def __init__(self, callback, name, when, data):
+        self.callback, self.name, self.when, self.data, self.removed = callback, name, when, data, False
+
+    @property
+    def time(self):
+        return self.when
+
+    def schedule_removal(self):
+        self.removed = True
+
+
+class _JobQueue:
+    """Hàng đợi job giả: chỉ ghi lại job nào được hẹn lúc nào."""
+
+    def __init__(self):
+        self.jobs: list[_Job] = []
+
+    def get_jobs_by_name(self, name):
+        return [j for j in self.jobs if j.name == name and not j.removed]
+
+    def run_daily(self, callback, time, data=None, name=None, **_):
+        self.jobs.append(_Job(callback, name, time, data))
+
+    def run_once(self, callback, when, data=None, name=None, **_):
+        self.jobs.append(_Job(callback, name, when, data))
+
+    def con(self, ten):
+        return [j for j in self.jobs if j.name == ten and not j.removed]
+
+
+def _hm_sau(phut):
+    t = G.now() + timedelta(minutes=phut)
+    return t.hour, t.minute
+
+
+def _lich(phut=10, **kw):
+    """Lịch với giờ đóng/mở cách bây giờ chừng ấy phút - như lúc job hỏi vừa chạy."""
+    return G.Lich(bat=True, mo=_hm_sau(phut), dong=_hm_sau(phut), **kw)
+
+
+_MAC_DINH = object()
+
+
+def _moi_truong(lich=_MAC_DINH, **cfg_kw):
     cfg = Config(token="x", owner_ids={OWNER}, log_chat_id=LOG, **cfg_kw)
     db = Storage(Path(tempfile.mkdtemp()) / "thu.db")
     db._set_setting("home_group", f"{A},{C},{D}")
+    if lich is _MAC_DINH:
+        lich = _lich()
     if lich is not None:
         for k, v in lich.ra_cai_dat().items():
             db._set_setting(k, v)
     bot = _Bot()
     context = SimpleNamespace(
         application=SimpleNamespace(bot_data={"cfg": cfg, "db": db}),
-        bot_data=None, bot=bot, job_queue=None, args=[], job=None,
+        bot_data=None, bot=bot, job_queue=_JobQueue(), args=[], job=None,
     )
     return context, bot, db
 
 
+def _khoi_dong_lai(context):
+    """Bot khởi động lại: mất hết RAM (bot_data, job), database còn nguyên."""
+    cfg, db = context.application.bot_data["cfg"], context.application.bot_data["db"]
+    context.application = SimpleNamespace(bot_data={"cfg": cfg, "db": db})
+    context.job_queue = _JobQueue()
+    return context
+
+
 def _den_gio(context, viec):
+    """Job hỏi (trước giờ 10 phút) chạy."""
     context.job = SimpleNamespace(data=viec)
     asyncio.run(B._gio_den(context))
 
 
-def _het_cho(context, viec, ts):
+def _toi_gio(context, viec, ts):
+    """Đúng giờ đóng/mở."""
     context.job = SimpleNamespace(data=(viec, ts))
-    asyncio.run(B._gio_het_cho(context))
+    asyncio.run(B._gio_toi_gio(context))
 
 
 class _Query:
@@ -184,93 +252,175 @@ def _bam(context, data, **kw):
 
 
 def _cau_hoi(bot):
-    """(chat, nội dung, mã nút làm, mã nút bỏ) của câu hỏi vừa gửi."""
+    """Câu hỏi vừa gửi: chat, nội dung, mã ba nút, mốc câu hỏi."""
     chat, chu, kb = next(x for x in bot.gui if x[2] is not None)
-    lam, bo = kb.inline_keyboard[0]
-    return chat, chu, lam.callback_data, bo.callback_data
+    nut = {G.doc_nut(b.callback_data)[0]: b.callback_data
+           for hang in kb.inline_keyboard for b in hang}
+    return SimpleNamespace(chat=chat, chu=chu, hen=nut[G.HEN], bo=nut[G.BO], lam=nut[G.LAM],
+                           ts=G.doc_nut(nut[G.LAM])[2])
 
 
-def test_den_gio_thi_hoi_owner_chua_lam_gi():
+def test_truoc_gio_thi_hoi_va_hen_dung_gio_moi_lam():
     context, bot, db = _moi_truong()
     _den_gio(context, "dong")
-    chat, chu, lam, bo = _cau_hoi(bot)
-    assert chat == OWNER
-    assert "đến giờ đóng nhóm" in chu and "<b>3</b> nhóm" in chu and "10 phút" in chu
-    assert G.doc_nut(lam)[:2] == (True, "dong") and G.doc_nut(bo)[:2] == (False, "dong")
-    assert bot.quyen == [], "chưa ai bấm thì chưa được đụng tới nhóm"
+    h = _cau_hoi(bot)
+    assert h.chat == OWNER
+    assert re.search(r"\d\d:\d\d sẽ đóng nhóm</b> \(còn (9|10) phút\)", h.chu)
+    assert "<b>3</b> nhóm" in h.chu and "Không ai bấm thì đúng" in h.chu
+    assert bot.quyen == [], "hỏi trước thôi, chưa được đụng tới nhóm"
+    # Đã hẹn đúng giờ đóng.
+    hen = context.job_queue.con("gio:lam:dong")
+    assert len(hen) == 1 and hen[0].callback is B._gio_toi_gio and hen[0].data == ("dong", h.ts)
+    assert hen[0].when == G.lan_toi(asyncio.run(B._doc_lich(db)).dong, G.now() - timedelta(minutes=1))
 
 
-def test_bam_dong_ngay_thi_dong_moi_nhom_mot_lan():
+def test_dong_y_thi_dung_gio_moi_dong():
     context, bot, db = _moi_truong()
     _den_gio(context, "dong")
-    _chat, _chu, lam, _bo = _cau_hoi(bot)
-    q = _bam(context, lam)
+    h = _cau_hoi(bot)
+    q = _bam(context, h.hen)
+    assert bot.quyen == [], "đồng ý chưa phải đóng ngay"
+    assert q.tra_loi[0][0].startswith("Đã đồng ý:")
+    # Câu hỏi đổi thành "đã đồng ý", vẫn còn nút đổi ý.
+    assert "bot sẽ đóng nhóm" in bot.sua[-1][2] and "Chủ 1 đã đồng ý" in bot.sua[-1][2]
+    con_nut = [b.callback_data for hang in bot.sua_nut[-1].inline_keyboard for b in hang]
+    assert con_nut == [h.lam, h.bo]
+    _toi_gio(context, "dong", h.ts)
     assert sorted(g for g, _, _ in bot.quyen) == sorted([A, C, D])
     assert all(p == G.CLOSED and doc_lap for _, p, doc_lap in bot.quyen)
-    # Câu hỏi được sửa thành kết quả, bot logs có ghi.
-    assert bot.sua and "Đã đóng 3 nhóm" in bot.sua[-1][2] and "Chủ 1" in bot.sua[-1][2]
+    assert "Đã đóng 3 nhóm" in bot.sua[-1][2] and "Chủ 1 đã đồng ý" in bot.sua[-1][2]
+    assert bot.sua_nut[-1] is None, "xong thì bỏ hết nút"
     assert any(c == LOG and "Đã đóng 3 nhóm" in t for c, t, _ in bot.gui)
     assert asyncio.run(db.get_setting("gio:cuoi")).startswith("dong:")
-    # Bấm lần nữa, rồi hết giờ chờ: không làm lại.
-    q2 = _bam(context, lam)
-    assert q2.tra_loi == [("Đã xử lý rồi.", True)]
-    _het_cho(context, "dong", G.doc_nut(lam)[2])
+
+
+def test_dong_y_roi_doi_y_khong_dong_nua():
+    context, bot, db = _moi_truong()
+    _den_gio(context, "dong")
+    h = _cau_hoi(bot)
+    _bam(context, h.hen)
+    _bam(context, h.bo)
+    _toi_gio(context, "dong", h.ts)
+    assert bot.quyen == []
+    assert "Không đóng nhóm" in bot.sua[-1][2] and "vẫn mở" in bot.sua[-1][2]
+
+
+def test_dong_ngay_bay_gio_thi_toi_gio_khong_lam_lai():
+    context, bot, db = _moi_truong()
+    _den_gio(context, "dong")
+    h = _cau_hoi(bot)
+    _bam(context, h.lam)
+    assert sorted(g for g, _, _ in bot.quyen) == sorted([A, C, D])
+    assert "Đã đóng 3 nhóm" in bot.sua[-1][2] and "đóng ngay, bấm bởi Chủ 1" in bot.sua[-1][2]
+    assert _bam(context, h.lam).tra_loi == [("Đã xử lý rồi.", True)]
+    assert _bam(context, h.hen).tra_loi == [("Đã xử lý rồi.", True)]
+    _toi_gio(context, "dong", h.ts)
     assert len(bot.quyen) == 3
 
 
 def test_bam_bo_qua_thi_giu_nguyen():
     context, bot, db = _moi_truong()
     _den_gio(context, "dong")
-    _chat, _chu, lam, bo = _cau_hoi(bot)
-    _bam(context, bo)
+    h = _cau_hoi(bot)
+    _bam(context, h.bo)
     assert bot.quyen == []
     assert "Không đóng nhóm" in bot.sua[-1][2] and "vẫn mở" in bot.sua[-1][2]
-    # Hết giờ chờ sau đó cũng không tự đóng.
-    _het_cho(context, "dong", G.doc_nut(bo)[2])
+    _toi_gio(context, "dong", h.ts)
     assert bot.quyen == []
 
 
-def test_khong_ai_bam_thi_tu_lam():
+def test_khong_ai_bam_thi_dung_gio_tu_lam():
     context, bot, db = _moi_truong()
     _den_gio(context, "mo")
-    _chat, _chu, lam, _bo = _cau_hoi(bot)
-    _het_cho(context, "mo", G.doc_nut(lam)[2])
+    h = _cau_hoi(bot)
+    _toi_gio(context, "mo", h.ts)
     assert sorted(g for g, _, _ in bot.quyen) == sorted([A, C, D])
     assert all(p == G.OPEN for _, p, _ in bot.quyen)
-    assert "tự động" in bot.sua[-1][2]
-    # Bấm muộn sau khi bot đã tự làm.
-    assert _bam(context, lam).tra_loi == [("Đã xử lý rồi.", True)]
+    assert "tự động vì không ai bấm" in bot.sua[-1][2]
+    assert _bam(context, h.lam).tra_loi == [("Đã xử lý rồi.", True)]
     assert len(bot.quyen) == 3
 
 
-def test_tat_cong_tac_tu_lam_thi_khong_ai_bam_la_giu_nguyen():
+def test_tat_cong_tac_tu_lam_thi_phai_bam_dong_y():
     context, bot, db = _moi_truong()
     asyncio.run(control.set_flag(db, "lich_tu_lam", False))
     _den_gio(context, "dong")
-    _chat, chu, lam, _bo = _cau_hoi(bot)
-    assert "giữ nguyên" in chu
-    _het_cho(context, "dong", G.doc_nut(lam)[2])
+    h = _cau_hoi(bot)
+    assert "Phải bấm ✅" in h.chu
+    _toi_gio(context, "dong", h.ts)
+    assert bot.quyen == [] and "Không đóng nhóm" in bot.sua[-1][2]
+    # Hôm sau có bấm đồng ý thì đúng giờ vẫn đóng.
+    context, bot, db = _moi_truong()
+    asyncio.run(control.set_flag(db, "lich_tu_lam", False))
+    _den_gio(context, "dong")
+    h = _cau_hoi(bot)
+    _bam(context, h.hen)
+    _toi_gio(context, "dong", h.ts)
+    assert len(bot.quyen) == 3
+
+
+def test_khoi_dong_lai_trong_10_phut_van_dung_gio_dong():
+    """VPS tự cập nhật đúng lúc 22:55: không hỏi lại, đúng 23:00 vẫn đóng."""
+    context, bot, db = _moi_truong()
+    _den_gio(context, "dong")
+    h = _cau_hoi(bot)
+    _bam(context, h.hen)
+    so_tin = len(bot.gui)
+
+    _khoi_dong_lai(context)
+    B._gio_len_lich(context.job_queue, asyncio.run(B._doc_lich(db)))
+    ngay = context.job_queue.con("gio:ngay:dong")
+    assert len(ngay) == 1 and ngay[0].callback is B._gio_den, "đang trong 10 phút: chạy lại ngay"
+    _den_gio(context, "dong")
+    assert len(bot.gui) == so_tin, "không hỏi lại lần hai"
+    assert context.job_queue.con("gio:lam:dong")[0].data == ("dong", h.ts)
+    _toi_gio(context, "dong", h.ts)
+    assert len(bot.quyen) == 3
+    # Sửa được cả tin hỏi gửi TRƯỚC lúc khởi động lại (danh sách tin lưu trong DB).
+    assert bot.sua[-1][:2] == (OWNER, 1) and "Đã đóng 3 nhóm" in bot.sua[-1][2]
+
+
+def test_khoi_dong_lai_sau_khi_bo_qua_thi_thoi():
+    context, bot, db = _moi_truong()
+    _den_gio(context, "dong")
+    h = _cau_hoi(bot)
+    _bam(context, h.bo)
+    _khoi_dong_lai(context)
+    _den_gio(context, "dong")
+    assert context.job_queue.con("gio:lam:dong") == []
+    assert len([x for x in bot.gui if x[2] is not None]) == 1
+
+
+def test_tat_lich_trong_luc_cho_thi_khong_dong():
+    context, bot, db = _moi_truong()
+    _den_gio(context, "dong")
+    h = _cau_hoi(bot)
+    lich = asyncio.run(B._doc_lich(db))
+    lich.bat = False
+    asyncio.run(B._luu_lich(db, lich))
+    B._gio_len_lich(context.job_queue, lich)
+    assert context.job_queue.con("gio:lam:dong") == [], "job đóng đã hẹn bị gỡ"
+    _toi_gio(context, "dong", h.ts)   # lỡ job vẫn chạy thì cũng không đóng
     assert bot.quyen == []
-    assert "Không đóng nhóm" in bot.sua[-1][2]
 
 
 def test_nut_cua_cau_hoi_cu_khong_con_tac_dung():
     context, bot, db = _moi_truong()
     _den_gio(context, "dong")
-    _c, _t, lam_cu, _b = _cau_hoi(bot)
-    # Câu hỏi hôm sau (mốc thời gian khác).
-    ts_moi = G.doc_nut(lam_cu)[2] + 86400
-    asyncio.run(db.set_setting("gio:hoi:dong", str(ts_moi)))
-    q = _bam(context, lam_cu)
-    assert q.tra_loi == [("Câu hỏi này đã cũ.", True)] and bot.quyen == []
+    h = _cau_hoi(bot)
+    asyncio.run(db.set_setting("gio:hoi:dong", str(h.ts + 86400)))   # câu hỏi hôm sau
+    for ma in (h.lam, h.hen):
+        assert _bam(context, ma).tra_loi == [("Câu hỏi này đã cũ.", True)]
+    assert bot.quyen == []
 
 
 def test_nguoi_la_khong_bam_duoc():
     context, bot, db = _moi_truong()
     _den_gio(context, "dong")
-    _c, _t, lam, _b = _cau_hoi(bot)
-    q = _bam(context, lam, user=999)
-    assert q.tra_loi[0][1] is True and bot.quyen == []
+    h = _cau_hoi(bot)
+    for ma in (h.lam, h.hen, h.bo):
+        assert _bam(context, ma, user=999).tra_loi[0][1] is True
+    assert bot.quyen == [] and asyncio.run(db.get_setting("gio:dongy:dong")) is None
 
 
 def test_lich_tat_thi_khong_hoi():
@@ -280,11 +430,11 @@ def test_lich_tat_thi_khong_hoi():
 
 
 def test_nhom_khong_theo_lich_thi_khong_dung_toi():
-    context, bot, db = _moi_truong(G.Lich(bat=True, bo={C}))
+    context, bot, db = _moi_truong(_lich(bo={C}))
     _den_gio(context, "dong")
-    _c, chu, lam, _b = _cau_hoi(bot)
-    assert "<b>2</b> nhóm" in chu
-    _bam(context, lam)
+    h = _cau_hoi(bot)
+    assert "<b>2</b> nhóm" in h.chu
+    _bam(context, h.lam)
     assert sorted(g for g, _, _ in bot.quyen) == sorted([A, D])
 
 
@@ -292,16 +442,14 @@ def test_owner_chua_start_bot_thi_hoi_o_bot_logs():
     context, bot, db = _moi_truong()
     bot.loi_gui.add(OWNER)
     _den_gio(context, "dong")
-    chat, *_ = _cau_hoi(bot)
-    assert chat == LOG
+    assert _cau_hoi(bot).chat == LOG
 
 
 def test_nhom_loi_thi_bao_ten_nhom_va_ly_do():
     context, bot, db = _moi_truong()
     bot.khong_quyen.add(D)
     _den_gio(context, "dong")
-    _c, _t, lam, _b = _cau_hoi(bot)
-    _bam(context, lam)
+    _bam(context, _cau_hoi(bot).lam)
     kq = bot.sua[-1][2]
     assert "Đã đóng 2 nhóm" in kq and "Không đóng được 1 nhóm" in kq
     assert f"Nhóm {D} (<code>{D}</code>): bot thiếu quyền Ban users" in kq
@@ -372,12 +520,12 @@ def test_open_group_theo_chat_id():
 def test_lenh_tay_tra_loi_luon_cau_hoi_dang_cho():
     context, bot, db = _moi_truong()
     _den_gio(context, "dong")
-    _c, _t, lam, _b = _cau_hoi(bot)
+    h = _cau_hoi(bot)
     _lenh(context, B.cmd_close_group)
     assert len(bot.quyen) == 3
     assert "Đã đóng 3 nhóm" in bot.sua[-1][2], "câu hỏi được sửa, không còn nút"
-    _het_cho(context, "dong", G.doc_nut(lam)[2])
-    assert len(bot.quyen) == 3, "hết giờ chờ không đóng lại lần nữa"
+    _toi_gio(context, "dong", h.ts)
+    assert len(bot.quyen) == 3, "tới giờ không đóng lại lần nữa"
 
 
 def test_nguoi_thuong_khong_dung_duoc_lenh():
@@ -411,40 +559,39 @@ def test_schedule_dat_gio_va_loai_nhom():
     assert "Không hiểu giờ" in ra
 
 
-class _Job:
-    def __init__(self, name, time, data):
-        self.name, self.time, self.data, self.removed = name, time, data, False
-
-    def schedule_removal(self):
-        self.removed = True
+def _luc(gio, phut):
+    return lambda: datetime(2026, 12, 10, gio, phut, 30, tzinfo=G.TZ)
 
 
-class _JobQueue:
-    def __init__(self):
-        self.jobs: list[_Job] = []
-
-    def get_jobs_by_name(self, name):
-        return [j for j in self.jobs if j.name == name and not j.removed]
-
-    def run_daily(self, callback, time, data=None, name=None, **_):
-        assert callback is B._gio_den
-        self.jobs.append(_Job(name, time, data))
-
-    def con(self):
-        return {(j.name, j.data, j.time.hour, j.time.minute) for j in self.jobs if not j.removed}
-
-
-def test_dat_job_theo_gio_viet_nam():
+def test_dat_job_hoi_truoc_10_phut_theo_gio_viet_nam(monkeypatch):
+    monkeypatch.setattr(G, "now", _luc(15, 0))
     jq = _JobQueue()
     B._gio_len_lich(jq, G.Lich(bat=True, mo=(11, 0), dong=(23, 0)))
-    assert jq.con() == {("gio:mo", "mo", 11, 0), ("gio:dong", "dong", 23, 0)}
-    assert all(j.time.tzinfo is G.TZ for j in jq.jobs), "11:00 giờ VN, không phải 11:00 UTC"
+    hoi = {(j.name, j.data, j.time.hour, j.time.minute)
+           for j in jq.jobs if not j.removed}
+    assert hoi == {("gio:mo", "mo", 10, 50), ("gio:dong", "dong", 22, 50)}
+    assert all(j.time.tzinfo is G.TZ for j in jq.jobs), "10:50 giờ VN, không phải 10:50 UTC"
     # Đổi giờ: job cũ bị gỡ, chỉ còn job mới.
-    B._gio_len_lich(jq, G.Lich(bat=True, mo=(8, 30), dong=(22, 0)))
-    assert jq.con() == {("gio:mo", "mo", 8, 30), ("gio:dong", "dong", 22, 0)}
+    B._gio_len_lich(jq, G.Lich(bat=True, mo=(0, 5), dong=(22, 0)))
+    hoi = {(j.name, j.time.hour, j.time.minute) for j in jq.jobs if not j.removed}
+    assert hoi == {("gio:mo", 23, 55), ("gio:dong", 21, 50)}
     # Tắt lịch: không còn job nào.
     B._gio_len_lich(jq, G.Lich(bat=False))
-    assert jq.con() == set()
+    assert [j for j in jq.jobs if not j.removed] == []
+
+
+def test_dat_lich_ngay_trong_10_phut_truoc_gio_thi_hoi_luon(monkeypatch):
+    monkeypatch.setattr(G, "now", _luc(22, 55))
+    jq = _JobQueue()
+    B._gio_len_lich(jq, G.Lich(bat=True, mo=(11, 0), dong=(23, 0)))
+    ngay = jq.con("gio:ngay:dong")
+    assert len(ngay) == 1 and ngay[0].when == 10 and ngay[0].data == "dong"
+    assert jq.con("gio:ngay:mo") == []
+    # 22:49 thì chưa: job 22:50 hôm nay tự chạy.
+    monkeypatch.setattr(G, "now", _luc(22, 49))
+    jq = _JobQueue()
+    B._gio_len_lich(jq, G.Lich(bat=True, mo=(11, 0), dong=(23, 0)))
+    assert jq.con("gio:ngay:dong") == []
 
 
 def test_qua_captcha_luc_nhom_dong_thi_duoc_tra_quyen_luc_mo():

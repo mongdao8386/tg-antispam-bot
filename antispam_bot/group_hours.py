@@ -1,12 +1,14 @@
-"""Giờ mở / đóng nhóm: sáng mở, tối đóng, đến giờ bot hỏi trước khi làm.
+"""Giờ mở / đóng nhóm: sáng mở, tối đóng, bot hỏi trước khi làm.
 
 Đóng nhóm = tắt hết quyền của thành viên (admin vẫn nhắn được). Mở nhóm = bật
 lại ĐÚNG bộ quyền nhóm vẫn dùng (OPEN bên dưới), không phải "bật hết": bật hết
 là vô tình cho thêm nhạc, file, sticker, link xem trước... mà nhóm cố ý tắt.
 
-Đến giờ, bot nhắn riêng cho owner một câu hỏi kèm hai nút: làm ngay, hoặc bỏ
-qua lần này. Không ai bấm sau CHO_PHUT phút thì bot tự làm (tắt được bằng công
-tắc "lich_tu_lam" trong ⚙️) - lịch đặt ra là để chạy cả khi owner đang ngủ.
+TRƯỚC giờ HOI_TRUOC_PHUT phút (22:50 cho giờ đóng 23:00), bot nhắn riêng owner
+một câu hỏi kèm nút: đồng ý (đúng giờ thì làm), làm ngay bây giờ, hoặc bỏ qua
+lần này. Đúng giờ mà không ai bấm thì bot tự làm (tắt được bằng công tắc
+"lich_tu_lam" trong ⚙️) - lịch đặt ra là để chạy cả khi owner đang ngủ. Hỏi
+sát giờ mới hỏi thì owner không kịp trả lời.
 
 Lịch lưu trong bảng bot_settings nên khởi động lại không mất:
     gio:on     "1" / "0"
@@ -14,6 +16,8 @@ Lịch lưu trong bảng bot_settings nên khởi động lại không mất:
     gio:dong   "23:00"
     gio:bo     các nhóm KHÔNG theo lịch, "id,id"
     gio:cuoi   lần đóng/mở gần nhất, "dong:<epoch>" / "mo:<epoch>"
+    gio:hoi:<việc>    mốc câu hỏi mới nhất         gio:xong:<việc>  câu hỏi đã xử lý
+    gio:dongy:<việc>  "<mốc>|<tên>" đã bấm đồng ý  gio:tin:<việc>   tin hỏi "chat:id,..."
 
 Module này chỉ dựng dữ liệu và văn bản - không gọi Telegram - nên kiểm thử
 được mà không cần bot chạy. Phần gọi Telegram nằm ở bot.py.
@@ -42,8 +46,8 @@ ICON = {DONG: "🔒", MO: "🔓"}
 MAC_DINH_MO = (11, 0)
 MAC_DINH_DONG = (23, 0)
 
-# Bao lâu sau câu hỏi thì coi như không ai trả lời.
-CHO_PHUT = 10
+# Hỏi trước giờ đóng/mở bấy nhiêu phút, để owner kịp trả lời.
+HOI_TRUOC_PHUT = 10
 # Nút trên câu hỏi cũ còn bấm được bao lâu (kể cả khi bot vừa khởi động lại).
 NUT_HET_HAN = 6 * 3600
 
@@ -107,6 +111,19 @@ def now() -> datetime:
     return datetime.now(TZ)
 
 
+def lan_toi(hm: tuple[int, int], luc: datetime | None = None) -> datetime:
+    """Lần tới đồng hồ chỉ hm (giờ VN), sau thời điểm luc."""
+    luc = (luc or now()).astimezone(TZ)
+    t = luc.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+    return t if t > luc else t + timedelta(days=1)
+
+
+def gio_hoi(hm: tuple[int, int]) -> tuple[int, int]:
+    """Giờ bot hỏi cho việc lúc hm: sớm hơn HOI_TRUOC_PHUT phút (00:05 -> 23:55)."""
+    phut = (hm[0] * 60 + hm[1] - HOI_TRUOC_PHUT) % (24 * 60)
+    return phut // 60, phut % 60
+
+
 @dataclass
 class Lich:
     bat: bool = False
@@ -143,57 +160,75 @@ class Lich:
 
     def ke_tiep(self, luc: datetime | None = None) -> tuple[str, datetime]:
         """(việc, thời điểm) sắp tới - để hiện "lần tới: đóng lúc 23:00"."""
-        luc = luc or now()
-        ung_vien = []
-        for viec, hm in ((MO, self.mo), (DONG, self.dong)):
-            t = luc.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
-            if t <= luc:
-                t += timedelta(days=1)
-            ung_vien.append((t, viec))
-        t, viec = min(ung_vien)
+        t, viec = min((lan_toi(hm, luc), viec) for viec, hm in ((MO, self.mo), (DONG, self.dong)))
         return viec, t
 
+    def gio(self, viec: str) -> tuple[int, int]:
+        return self.dong if viec == DONG else self.mo
+
 
 # --------------------------------------------------------------------------
-# Câu hỏi lúc đến giờ
+# Câu hỏi trước giờ
 # --------------------------------------------------------------------------
 
-def ma_nut(lam: bool, viec: str, ts: int) -> str:
-    return f"gio:{'lam' if lam else 'bo'}:{viec}:{ts}"
+LAM, HEN, BO = "lam", "hen", "bo"   # làm ngay / đồng ý, đúng giờ làm / bỏ qua lần này
 
 
-def doc_nut(data: str) -> tuple[bool, str, int] | None:
-    """'gio:lam:dong:1765...' -> (làm?, việc, mốc câu hỏi)."""
+def ma_nut(hanh: str, viec: str, ts: int) -> str:
+    return f"gio:{hanh}:{viec}:{ts}"
+
+
+def doc_nut(data: str) -> tuple[str, str, int] | None:
+    """'gio:hen:dong:1765...' -> (hành động, việc, mốc câu hỏi)."""
     p = (data or "").split(":")
-    if len(p) != 4 or p[0] != "gio" or p[1] not in ("lam", "bo") or p[2] not in (DONG, MO):
+    if len(p) != 4 or p[0] != "gio" or p[1] not in (LAM, HEN, BO) or p[2] not in (DONG, MO):
         return None
     try:
-        return p[1] == "lam", p[2], int(p[3])
+        return p[1], p[2], int(p[3])
     except ValueError:
         return None
 
 
-def cau_hoi(viec: str, gio: tuple[int, int], so_nhom: int, tu_lam: bool) -> str:
+def _viec_nay(viec: str, so_nhom: int) -> str:
     if viec == DONG:
-        dau = f"🔒 <b>{fmt(gio)} — đến giờ đóng nhóm</b>"
-        lam_gi = (f"Đóng <b>{so_nhom}</b> nhóm: tắt hết quyền gửi tin của thành viên "
-                  "(admin vẫn nhắn được).")
-    else:
-        dau = f"🔓 <b>{fmt(gio)} — đến giờ mở nhóm</b>"
-        lam_gi = (f"Mở <b>{so_nhom}</b> nhóm: thành viên gửi được tin nhắn, ảnh, video, "
-                  "tin nhắn video.")
-    sau = (f"Không ai bấm thì {CHO_PHUT} phút nữa bot tự {TEN[viec]}." if tu_lam
-           else f"Không ai bấm thì sau {CHO_PHUT} phút bot giữ nguyên, không {TEN[viec]}.")
-    return f"{dau}\n\n{lam_gi}\n<i>{sau}</i>"
+        return (f"Đóng <b>{so_nhom}</b> nhóm: tắt hết quyền gửi tin của thành viên "
+                "(admin vẫn nhắn được).")
+    return f"Mở <b>{so_nhom}</b> nhóm: thành viên gửi được tin nhắn, ảnh, video, tin nhắn video."
 
 
-def ban_phim_hoi(viec: str, ts: int) -> InlineKeyboardMarkup:
-    lam = f"{ICON[viec]} {TEN[viec].capitalize()} ngay"
-    bo = f"✋ Không {TEN[viec]} hôm nay"
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton(lam, callback_data=ma_nut(True, viec, ts)),
-        InlineKeyboardButton(bo, callback_data=ma_nut(False, viec, ts)),
-    ]])
+def cau_hoi(viec: str, gio: tuple[int, int], so_nhom: int, tu_lam: bool,
+            con_phut: int = HOI_TRUOC_PHUT) -> str:
+    dau = f"{ICON[viec]} <b>{fmt(gio)} sẽ {TEN[viec]} nhóm</b> (còn {con_phut} phút)"
+    sau = (f"Không ai bấm thì đúng {fmt(gio)} bot tự {TEN[viec]}." if tu_lam
+           else f"Phải bấm ✅ thì {fmt(gio)} bot mới {TEN[viec]}; không ai bấm thì giữ nguyên.")
+    return f"{dau}\n\n{_viec_nay(viec, so_nhom)}\n<i>{sau}</i>"
+
+
+def _nut_lam_ngay(viec: str, ts: int) -> InlineKeyboardButton:
+    return InlineKeyboardButton(f"{ICON[viec]} {TEN[viec].capitalize()} ngay bây giờ",
+                                callback_data=ma_nut(LAM, viec, ts))
+
+
+def _nut_bo(viec: str, ts: int) -> InlineKeyboardButton:
+    return InlineKeyboardButton(f"✋ Không {TEN[viec]} hôm nay", callback_data=ma_nut(BO, viec, ts))
+
+
+def ban_phim_hoi(viec: str, gio: tuple[int, int], ts: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"✅ Đồng ý, {fmt(gio)} {TEN[viec]}",
+                              callback_data=ma_nut(HEN, viec, ts)), _nut_bo(viec, ts)],
+        [_nut_lam_ngay(viec, ts)],
+    ])
+
+
+def da_dong_y(viec: str, gio: tuple[int, int], so_nhom: int, boi: str) -> str:
+    return (f"✅ <b>Đúng {fmt(gio)} bot sẽ {TEN[viec]} nhóm</b> · {boi} đã đồng ý\n\n"
+            f"{_viec_nay(viec, so_nhom)}\n<i>Đổi ý thì bấm bên dưới.</i>")
+
+
+def ban_phim_da_dong_y(viec: str, ts: int) -> InlineKeyboardMarkup:
+    """Đã đồng ý rồi vẫn được đổi ý: làm luôn, hoặc thôi không làm nữa."""
+    return InlineKeyboardMarkup([[_nut_lam_ngay(viec, ts), _nut_bo(viec, ts)]])
 
 
 def ket_qua(
@@ -226,7 +261,8 @@ def mo_ta(lich: Lich, so_nhom: int, cuoi: str | None = None) -> str:
     if lich.bat:
         viec, khi = lich.ke_tiep()
         dau = (f"⏰ Lịch: <b>BẬT</b> — mở {fmt(lich.mo)}, đóng {fmt(lich.dong)} (giờ VN)\n"
-               f"Lần tới: {TEN[viec]} lúc {khi:%H:%M %d/%m}")
+               f"Lần tới: {TEN[viec]} lúc {khi:%H:%M %d/%m} · "
+               f"bot hỏi trước {HOI_TRUOC_PHUT} phút")
     else:
         dau = (f"⏰ Lịch: <b>TẮT</b> (đã cài: mở {fmt(lich.mo)}, đóng {fmt(lich.dong)})")
     dau += f"\nNhóm theo lịch: <b>{so_nhom}</b>"
