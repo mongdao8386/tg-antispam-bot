@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from telegram.constants import ChatMemberStatus as S
 from telegram.constants import ChatType
-from telegram.error import Forbidden
+from telegram.error import BadRequest, Forbidden, RetryAfter, TimedOut
 
 from antispam_bot import bot as B
 from antispam_bot import control
@@ -136,10 +136,16 @@ class _Bot:
         self.gui: list[tuple[int, str]] = []
         self.anh: list[tuple[int, str, str]] = []
         self.anh_loi = False
+        # chat_id -> danh sách lỗi ném ra lần lượt ở mỗi lần gọi ban.
+        self.loi_ban: dict[int, list[Exception]] = {}
+        self.so_lan_ban: dict[int, int] = {}
 
     async def ban_chat_member(self, chat_id, user_id, **_):
+        self.so_lan_ban[chat_id] = self.so_lan_ban.get(chat_id, 0) + 1
         if chat_id in self.khong_quyen:
             raise Forbidden("not enough rights")
+        if self.loi_ban.get(chat_id):
+            raise self.loi_ban[chat_id].pop(0)
         self.da_ban.append((chat_id, user_id))
 
     async def unban_chat_member(self, chat_id, user_id, **_):
@@ -266,6 +272,58 @@ def test_mien_o_nhom_co_admin_seeding_va_bao_nhom_loi():
     assert bot.da_ban == []
     tin = bot.gui[0][1]
     assert "<b>0</b> nhóm khác" in tin and "miễn 1 nhóm" in tin and "không xoá được ở 1 nhóm" in tin
+    # Ghi đúng nhóm nào và lý do thật, không đoán "thiếu quyền?" cho mọi ca.
+    assert f"✗ {D}: bot thiếu quyền Ban users ở nhóm này" in tin
+    assert "thiếu quyền?" not in tin
+
+
+def test_telegram_bat_doi_hay_mang_chap_chon_thi_thu_lai_mot_lan(monkeypatch):
+    async def khong_doi(_giay):
+        return None
+    monkeypatch.setattr(B.asyncio, "sleep", khong_doi)
+    context, bot, db = _moi_truong()
+    bot.loi_ban = {C: [RetryAfter(3)], D: [TimedOut()]}
+    _chay(context, _cap_nhat(chat=A))
+    assert sorted(bot.da_ban) == sorted([(C, SPAM), (D, SPAM)])
+    assert bot.so_lan_ban == {C: 2, D: 2}
+    assert "không xoá được" not in bot.gui[0][1]
+
+
+def test_loi_lan_hai_hoac_loi_khac_thi_bao_nguyen_van(monkeypatch):
+    async def khong_doi(_giay):
+        return None
+    monkeypatch.setattr(B.asyncio, "sleep", khong_doi)
+    context, bot, db = _moi_truong()
+    bot.loi_ban = {
+        C: [RetryAfter(3), RetryAfter(3)],                     # thử lại vẫn hỏng
+        D: [BadRequest("Something brand new happened")],     # lỗi lạ: không thử lại
+    }
+    _chay(context, _cap_nhat(chat=A))
+    assert bot.da_ban == [] and bot.so_lan_ban == {C: 2, D: 1}
+    tin = bot.gui[0][1]
+    assert "không xoá được ở 2 nhóm" in tin
+    assert f"✗ {C}: Telegram bắt đợi vì gọi quá nhanh" in tin
+    assert f"✗ {D}: Something brand new happened" in tin
+
+
+@pytest.mark.parametrize("loi, y", [
+    ("Not enough rights to restrict/unrestrict chat member", "thiếu quyền"),
+    ("Bad Request: user_not_participant", "không có trong nhóm"),
+    ("Bad Request: PARTICIPANT_ID_INVALID", "không có trong nhóm"),
+    ("Bad Request: can't remove chat owner", "chủ/admin"),
+    ("Bad Request: user is an administrator of the chat", "chủ/admin"),
+    ("Forbidden: bot was kicked from the supergroup chat", "không còn ở nhóm"),
+    ("Bad Request: chat not found", "không còn ở nhóm"),
+    ("Flood control exceeded. Retry in 7 seconds", "bắt đợi"),
+    ("Timed out", "chập chờn"),
+])
+def test_giai_thich_loi_ban(loi, y):
+    assert y in L.ban_error_hint(loi)
+
+
+def test_loi_khong_nhan_ra_thi_giu_nguyen_van():
+    assert L.ban_error_hint("Bad Request: điều gì đó mới") == "Bad Request: điều gì đó mới"
+    assert L.ban_error_hint("") == "không rõ"
 
 
 @pytest.mark.parametrize("tat, chu", [
@@ -363,6 +421,14 @@ def test_lenh_ban_bo_qua_kenh_va_tai_khoan_he_thong():
     msg = _lenh_ban(context, ["-100555", "136817688"])
     assert bot.da_ban == [] and bot.gui == []
     assert "/block_user" in msg.tra_loi[0]
+
+
+def test_lenh_ban_bao_ly_do_nhom_loi_ngay_trong_tra_loi():
+    context, bot, db = _moi_truong()
+    bot.khong_quyen = {C}
+    msg = _lenh_ban(context, [str(SPAM)])
+    assert "<b>2</b> nhóm" in msg.tra_loi[0]
+    assert f"✗ <code>{C}</code>: bot thiếu quyền Ban users" in msg.tra_loi[0]
 
 
 def test_lenh_ban_khong_ban_owner():

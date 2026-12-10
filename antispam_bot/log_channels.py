@@ -99,6 +99,35 @@ HOW = {
 }
 
 
+# Lỗi Telegram khi ban -> câu dễ hiểu. So theo chữ thường, khớp chuỗi con.
+# Trước đây log chỉ ghi "bot thiếu quyền?" - đoán mò, trong khi lý do thật
+# thường là chuyện khác (nhóm thường, bị bắt đợi, bot đã bị đá ra).
+_LOI_BAN = (
+    (("not enough rights", "chat_admin_required", "need administrator rights",
+      "have no rights"), "bot thiếu quyền Ban users ở nhóm này"),
+    (("user_not_participant", "participant_id_invalid", "user not found",
+      "member not found"),
+     "người này không có trong nhóm (nhóm thường chưa lên supergroup thì không cấm trước được)"),
+    (("can't remove chat owner", "user is an administrator", "can't ban members in",
+      "user_admin_invalid"), "người này là chủ/admin ở nhóm đó"),
+    (("chat not found", "bot is not a member", "bot was kicked", "group chat was deactivated",
+      "chat_write_forbidden"), "bot không còn ở nhóm này"),
+    (("upgraded to a supergroup", "migrate"), "nhóm đã lên supergroup, ID cũ không dùng được nữa"),
+    (("flood control", "retry after", "too many requests"), "Telegram bắt đợi vì gọi quá nhanh"),
+    (("timed out", "network", "connection"), "mạng tới Telegram chập chờn"),
+)
+
+
+def ban_error_hint(err: str) -> str:
+    """Giải thích ngắn cho lỗi Telegram trả về khi ban. Không nhận ra thì
+    trả nguyên văn - thà khó đọc còn hơn đoán sai."""
+    thap = (err or "").lower()
+    for cac_mau, giai_thich in _LOI_BAN:
+        if any(m in thap for m in cac_mau):
+            return giai_thich
+    return err or "không rõ"
+
+
 def mention(name: str, uid: int, username: str = "") -> str:
     """Tên bấm được (mở hồ sơ) kèm @username nếu có."""
     ten = html.escape(name or str(uid))
@@ -118,10 +147,16 @@ def manual_log_text(
     how: str,
     removed: int,
     exempt: int,
-    failed: int,
+    failed: list[tuple[str, str]] | int,
     note: str = "",
 ) -> str:
-    """Nội dung một tin ở manual logs."""
+    """Nội dung một tin ở manual logs.
+
+    failed: [(tên nhóm, lỗi Telegram trả về)] - mỗi nhóm không xoá được ghi
+    một dòng kèm lý do, để admin biết đúng nhóm nào cần sửa gì.
+    """
+    chi_tiet = failed if isinstance(failed, list) else []
+    so_loi = len(failed) if isinstance(failed, list) else failed
     if admin_id == ANONYMOUS_ADMIN:
         ai_xoa = "<b>Admin ẩn danh</b>"
     else:
@@ -135,8 +170,8 @@ def manual_log_text(
     phu = []
     if exempt:
         phu.append(f"miễn {exempt} nhóm: admin/seeding/tin cậy")
-    if failed:
-        phu.append(f"không xoá được ở {failed} nhóm: bot thiếu quyền?")
+    if so_loi:
+        phu.append(f"không xoá được ở {so_loi} nhóm")
     if phu:
         them += f" ({'; '.join(phu)})"
     dong = [
@@ -147,6 +182,10 @@ def manual_log_text(
         f"Cách: {HOW.get(how, how)}",
         f"Bot xoá {'ở' if how == 'command' else 'thêm ở'}: {them}",
     ]
+    for ten_nhom, loi in chi_tiet[:10]:
+        dong.append(f"   ✗ {html.escape(ten_nhom)}: {html.escape(ban_error_hint(loi))}")
+    if len(chi_tiet) > 10:
+        dong.append(f"   … và {len(chi_tiet) - 10} nhóm khác")
     if note:
         dong.append(note)
     dong.append(f"Gỡ ở mọi nhóm: <code>/unban {uid}</code> (nhắn riêng bot)")

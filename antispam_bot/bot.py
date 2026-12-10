@@ -37,7 +37,9 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatMemberStatus, ChatType
-from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, TelegramError
+from telegram.error import (
+    BadRequest, Conflict, Forbidden, NetworkError, RetryAfter, TelegramError,
+)
 from telegram.request import HTTPXRequest
 from telegram.ext import (
     AIORateLimiter,
@@ -847,17 +849,36 @@ async def _ban_moi_nhom(
     nhom_goc = 0 nghĩa là đuổi ở mọi nhóm, không trừ nhóm nào. chi_moi_ra:
     ban rồi gỡ ngay (giống admin bấm "xoá" mà không cấm) - vào lại được.
 
-    Trả về (nhóm đã đuổi, nhóm được miễn, nhóm không đuổi được).
+    Trả về (nhóm đã đuổi, nhóm được miễn, [(nhóm không đuổi được, lỗi)]).
     """
     db = _db(context)
     nhom = [g for g in await _managed_groups(context) if g != nhom_goc]
     xong: list[int] = []
     mien: list[int] = []
-    loi: list[int] = []
+    loi: list[tuple[int, str]] = []
     if not nhom:
         return xong, mien, loi
 
     gioi_han = asyncio.Semaphore(5)
+
+    async def ban(gid: int) -> None:
+        # Đuổi 20+ nhóm cùng lúc thì Telegram có thể bắt đợi vài giây, mạng
+        # VN cũng hay đứt. Hai lỗi đó là tạm thời: đợi rồi thử lại MỘT lần.
+        # Ban lại người đã ban là vô hại nên thử lại không sợ trùng.
+        try:
+            await context.bot.ban_chat_member(gid, uid, revoke_messages=True)
+        except RetryAfter as exc:
+            cho = exc.retry_after
+            giay = cho.total_seconds() if isinstance(cho, timedelta) else float(cho)
+            await asyncio.sleep(min(giay, 30) + 0.5)
+            await context.bot.ban_chat_member(gid, uid, revoke_messages=True)
+        except NetworkError as exc:
+            # BadRequest là lớp con của NetworkError trong thư viện, nhưng là
+            # lỗi vĩnh viễn (sai ID, không phải thành viên...) - thử lại vô ích.
+            if isinstance(exc, BadRequest):
+                raise
+            await asyncio.sleep(2)
+            await context.bot.ban_chat_member(gid, uid, revoke_messages=True)
 
     async def duoi(gid: int) -> None:
         async with gioi_han:
@@ -866,9 +887,12 @@ async def _ban_moi_nhom(
                 mien.append(gid)
                 return
             try:
-                await context.bot.ban_chat_member(gid, uid, revoke_messages=True)
-            except TelegramError:
-                loi.append(gid)  # bot không đủ quyền ở nhóm đó
+                await ban(gid)
+            except TelegramError as exc:
+                # Giữ nguyên lời Telegram: "thiếu quyền" chỉ là MỘT trong
+                # nhiều lý do, đoán bừa thì admin sửa nhầm chỗ.
+                loi.append((gid, str(exc)))
+                log.warning("Không đuổi được %s (%s) ở nhóm %s: %s", ten, uid, gid, exc)
                 return
             if chi_moi_ra:
                 with contextlib.suppress(TelegramError):
@@ -938,6 +962,15 @@ async def _xu_ly_xoa_tay(
             chi_moi_ra=(how == "kick"),
         )
 
+    async def ten_tho(gid: int) -> str:
+        try:
+            return f"{(await context.bot.get_chat(gid)).title or '?'} ({gid})"
+        except TelegramError:
+            return str(gid)
+
+    chi_tiet_loi = [(await ten_tho(g), e) for g, e in loi[:10]]
+    chi_tiet_loi += [(str(g), e) for g, e in loi[10:]]
+
     tong = len(xong) + (0 if how == "command" else 1)
     await db.log_manual_ban(
         chat_id, uid, chat_title=chat_title, name=name, admin_id=admin_id,
@@ -951,7 +984,7 @@ async def _xu_ly_xoa_tay(
     await _send_log(context, log_channels.MANUAL, log_channels.manual_log_text(
         group=chat_title, group_id=chat_id, name=name, username=username, uid=uid,
         admin=admin_name, admin_id=admin_id, how=how,
-        removed=len(xong), exempt=len(mien), failed=len(loi),
+        removed=len(xong), exempt=len(mien), failed=chi_tiet_loi,
         note=log_channels.not_propagated_note(ghi_chu, uid) if ghi_chu else "",
     ))
     return xong, mien, loi
@@ -2463,6 +2496,10 @@ async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"🔨 {ai}: đã xoá ở <b>{len(xong)}</b> nhóm"
             + (f" ({', '.join(phu)})" if phu else "")
         )
+        for gid, e in loi[:5]:
+            dong.append(
+                f"   ✗ <code>{gid}</code>: {html.escape(log_channels.ban_error_hint(e))}"
+            )
     await _quiet_reply(
         update, context,
         "\n".join(dong) + "\n<i>Đã ghi vào manual logs. Gỡ: /unban &lt;id&gt;</i>" + loi_them,
