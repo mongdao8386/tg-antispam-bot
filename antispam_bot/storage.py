@@ -168,6 +168,23 @@ CREATE TABLE IF NOT EXISTS media_hashes (
 CREATE INDEX IF NOT EXISTS idx_media_hashes_so
     ON media_hashes (chat_id, media_type, created_at, file_hash, duration);
 CREATE INDEX IF NOT EXISTS idx_media_hashes_uid ON media_hashes (chat_id, file_uid);
+
+-- Admin tự tay xoá người (ban/kick trong Telegram, hoặc lệnh /ban). Tách khỏi
+-- offences: bảng đó dùng cho phanh tự động, /undo và tự học - lẫn lượt xoá
+-- tay vào thì admin xoá 5 người liền là bot tự phanh, /undo gỡ nhầm người.
+CREATE TABLE IF NOT EXISTS manual_bans (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts         INTEGER NOT NULL,
+    chat_id    INTEGER NOT NULL,             -- nhóm admin xoá; 0 = lệnh từ chat riêng
+    chat_title TEXT    NOT NULL DEFAULT '',
+    user_id    INTEGER NOT NULL,
+    name       TEXT    NOT NULL DEFAULT '',
+    admin_id   INTEGER NOT NULL DEFAULT 0,
+    admin_name TEXT    NOT NULL DEFAULT '',
+    how        TEXT    NOT NULL,             -- 'ban' | 'kick' | 'command'
+    group_count INTEGER NOT NULL DEFAULT 0   -- bot xoá được ở bấy nhiêu nhóm
+);
+CREATE INDEX IF NOT EXISTS idx_manual_bans_ts ON manual_bans (ts);
 """
 
 
@@ -405,6 +422,42 @@ class Storage:
 
     async def clear_offences(self, chat_id: int, user_id: int) -> int:
         return await self._run(self._clear_offences, chat_id, user_id)
+
+    # -- manual bans (admin tự tay xoá) -------------------------------------
+
+    def _log_manual_ban(
+        self, chat_id: int, chat_title: str, user_id: int, name: str, admin_id: int,
+        admin_name: str, how: str, groups: int,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO manual_bans (ts, chat_id, chat_title, user_id, name, admin_id,"
+            " admin_name, how, group_count) VALUES (?,?,?,?,?,?,?,?,?)",
+            (int(time.time()), chat_id, chat_title[:80], user_id, name[:80], admin_id,
+             admin_name[:80], how, groups),
+        )
+        self._conn.commit()
+
+    async def log_manual_ban(
+        self, chat_id: int, user_id: int, *, chat_title: str = "", name: str = "",
+        admin_id: int = 0, admin_name: str = "", how: str = "ban", groups: int = 0,
+    ) -> None:
+        await self._run(
+            self._log_manual_ban, chat_id, chat_title, user_id, name, admin_id,
+            admin_name, how, groups,
+        )
+
+    def _recent_manual_bans(self, limit: int) -> list[tuple]:
+        cur = self._conn.execute(
+            "SELECT ts, chat_id, chat_title, user_id, name, admin_id, admin_name, how,"
+            " group_count "
+            "FROM manual_bans ORDER BY ts DESC, id DESC LIMIT ?",
+            (limit,),
+        )
+        return cur.fetchall()
+
+    async def recent_manual_bans(self, limit: int = 15) -> list[tuple]:
+        """Các lượt admin xoá tay gần nhất, mới nhất trước."""
+        return await self._run(self._recent_manual_bans, limit)
 
     def _stats(self, chat_id: int) -> tuple[int, int, int]:
         cur = self._conn.execute(

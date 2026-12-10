@@ -1,7 +1,8 @@
 """Bot chống spam Telegram - hoạt động im lặng.
 
 Nguyên tắc: bot không bao giờ nhắn gì trong nhóm. Tin spam bị xoá, người gửi
-bị xử lý, và toàn bộ dấu vết chỉ xuất hiện ở LOG_CHAT_ID (nếu có cấu hình).
+bị xử lý, và toàn bộ dấu vết chỉ xuất hiện ở ba kênh log (xem log_channels.py):
+LOG_CHAT_ID, SOURCE_LOG_CHAT_ID, MANUAL_LOG_CHAT_ID (nếu có cấu hình).
 Lệnh quản trị cũng tự xoá sau vài giây để nhóm luôn sạch.
 """
 
@@ -52,8 +53,8 @@ from telegram.ext import (
 )
 
 from . import (
-    anhhash, captcha, control, menu, ngucanh, ocr, presets, qrscan, raivai, trunglap, tuhoc,
-    vantay,
+    anhhash, captcha, control, log_channels, menu, ngucanh, ocr, presets, qrscan, raivai,
+    trunglap, tuhoc, vantay,
 )
 from .config import VALID_ACTIONS, Config
 from .detector import MessageFacts, Verdict, analyse
@@ -757,10 +758,50 @@ async def _scan_image(
     return has_qr, payloads, text, vt_anh
 
 
+async def _send_log(
+    context: ContextTypes.DEFAULT_TYPE, kind: str, body: str,
+    *, photo: str | None = None, video: str | None = None,
+) -> bool:
+    """Gửi một tin vào kênh log của loại này (BOT / SOURCE / MANUAL).
+
+    Kèm ảnh/video (file_id) thì gửi luôn ảnh đó với chữ làm caption - vẫn gửi
+    được dù tin gốc đã bị xoá, nên source logs cho xem được đúng tấm đã xoá.
+    Gửi ảnh hỏng thì lùi về gửi chữ, log không bao giờ mất chỉ vì cái ảnh.
+    """
+    cid = log_channels.channel_for(_cfg(context), kind)
+    if not cid:
+        return False
+    if (photo or video) and len(body) <= log_channels.CAPTION_MAX:
+        try:
+            if photo:
+                await context.bot.send_photo(cid, photo, caption=body, parse_mode="HTML")
+            else:
+                await context.bot.send_video(cid, video, caption=body, parse_mode="HTML")
+            return True
+        except TelegramError as exc:
+            log.debug("Không gửi kèm ảnh/video vào %s, gửi chữ thôi: %s", cid, exc)
+    try:
+        await context.bot.send_message(
+            cid, body, parse_mode="HTML", disable_web_page_preview=True
+        )
+        return True
+    except TelegramError as exc:
+        goi_y = ""
+        if "not found" in str(exc).lower():
+            goi_y = " — bot chưa được thêm vào chat này (thêm bot vào đó và cấp quyền admin)"
+        log.warning(
+            "Không gửi được %s tới %s: %s%s", log_channels.NAMES[kind], cid, exc, goi_y
+        )
+        return False
+
+
 async def _report(
-    context: ContextTypes.DEFAULT_TYPE, chat: Chat, msg: Message, verdict, action: str
+    context: ContextTypes.DEFAULT_TYPE, chat: Chat, msg: Message, verdict, action: str,
+    kind: str = log_channels.BOT,
 ) -> None:
-    """Ghi log ra console và (nếu có) kênh log riêng. Không bao giờ nhắn vào nhóm."""
+    """Ghi log ra console và (nếu có) kênh log của loại này. Không bao giờ nhắn
+    vào nhóm. kind=SOURCE cho ảnh/video trùng ở nhóm tài nguyên: gửi kèm luôn
+    tấm ảnh/video đó."""
     user = msg.from_user
     who = f"{user.full_name} (@{user.username})" if user and user.username else (
         user.full_name if user else (msg.sender_chat.title if msg.sender_chat else "?")
@@ -772,61 +813,177 @@ async def _report(
     # LOG_CHAT_ID va bang offences da luu day du roi.
     log.debug("[%s] %s | %s (%s) | %s", action.upper(), chat.title or chat.id, who, uid, verdict.summary())
 
-    cfg = _cfg(context)
-    if not cfg.log_chat_id:
+    if not log_channels.channel_for(_cfg(context), kind):
         return
     ly_do = "; ".join(verdict.reasons)
+    bieu_tuong = "♻️" if kind == log_channels.SOURCE else "🛡"
     body = (
-        f"🛡 <b>{html.escape(action.upper())}</b>\n"
+        f"{bieu_tuong} <b>{html.escape(action.upper())}</b>\n"
         f"Nhóm: {html.escape(chat.title or str(chat.id))} (<code>{chat.id}</code>)\n"
         f"Người gửi: {html.escape(who)} (<code>{uid}</code>)\n"
         f"Lý do: {html.escape(ly_do)}\n"
         f"Nội dung:\n<pre>{html.escape(excerpt)}</pre>"
     )
-    try:
-        await context.bot.send_message(
-            cfg.log_chat_id, body, parse_mode="HTML", disable_web_page_preview=True
-        )
-    except TelegramError as exc:
-        goi_y = ""
-        if "not found" in str(exc).lower():
-            goi_y = " — bot chưa được thêm vào chat này (thêm bot vào đó và cấp quyền admin)"
-        log.warning("Không gửi được log tới %s: %s%s", cfg.log_chat_id, exc, goi_y)
+    photo = video = None
+    if kind == log_channels.SOURCE:
+        if msg.photo:
+            photo = msg.photo[-1].file_id
+        elif msg.video:
+            video = msg.video.file_id
+    await _send_log(context, kind, body, photo=photo, video=video)
 
 
 async def _ban_moi_nhom(
-    context: ContextTypes.DEFAULT_TYPE, uid: int, nhom_goc: int, ten: str
-) -> None:
+    context: ContextTypes.DEFAULT_TYPE, uid: int, nhom_goc: int, ten: str,
+    *, chi_moi_ra: bool = False,
+) -> tuple[list[int], list[int], list[int]]:
     """Đuổi một người khỏi TẤT CẢ nhóm đang quản lý, không chỉ nhóm họ vừa phá.
 
     Vì sao cần: kẻ rải quảng cáo vào sẵn cả 15 nhóm rồi phá lần lượt. Chỉ ban
     ở nhóm vừa phá thì họ vẫn nguyên ở 14 nhóm còn lại, và bot cứ chạy theo
     sau đuổi từng nhóm một. Số liệu thực tế: có tài khoản bị ban tới 13 lần ở
     13 nhóm khác nhau - đáng lẽ chỉ cần một lần.
+
+    nhom_goc = 0 nghĩa là đuổi ở mọi nhóm, không trừ nhóm nào. chi_moi_ra:
+    ban rồi gỡ ngay (giống admin bấm "xoá" mà không cấm) - vào lại được.
+
+    Trả về (nhóm đã đuổi, nhóm được miễn, nhóm không đuổi được).
     """
     db = _db(context)
     nhom = [g for g in await _managed_groups(context) if g != nhom_goc]
+    xong: list[int] = []
+    mien: list[int] = []
+    loi: list[int] = []
     if not nhom:
-        return
+        return xong, mien, loi
 
     gioi_han = asyncio.Semaphore(5)
-    xong: list[int] = []
 
     async def duoi(gid: int) -> None:
         async with gioi_han:
             # Admin, seeding, trusted ở nhóm đó thì tha - là người của mình.
             if await _mien_ban(uid, gid, context):
+                mien.append(gid)
                 return
             try:
                 await context.bot.ban_chat_member(gid, uid, revoke_messages=True)
-                await db.forget_member(gid, uid)
-                xong.append(gid)
             except TelegramError:
-                pass  # bot không đủ quyền ở nhóm đó, hoặc người này vốn không ở đó
+                loi.append(gid)  # bot không đủ quyền ở nhóm đó
+                return
+            if chi_moi_ra:
+                with contextlib.suppress(TelegramError):
+                    await context.bot.unban_chat_member(gid, uid, only_if_banned=True)
+            await db.forget_member(gid, uid)
+            xong.append(gid)
 
     await asyncio.gather(*(duoi(g) for g in nhom))
     if xong:
         log.info("Đuổi %s (%s) khỏi %d nhóm còn lại.", ten, uid, len(xong))
+    return xong, mien, loi
+
+
+# ---------------------------------------------------------------------------
+# Admin tự tay xoá người -> xoá ở mọi nhóm, ghi manual logs
+# ---------------------------------------------------------------------------
+
+# uid -> lúc vừa xử lý xoá tay. Admin ban cùng một người ở 3 nhóm liền tay thì
+# chỉ chạy dây chuyền và ghi log MỘT lần, không phải 3.
+_vua_xoa_tay: dict[int, float] = {}
+
+
+async def _xu_ly_xoa_tay(
+    context: ContextTypes.DEFAULT_TYPE, *, chat_id: int, chat_title: str, uid: int,
+    name: str, username: str, admin_id: int, admin_name: str, how: str,
+) -> tuple[list[int], list[int], list[int]]:
+    """Một người vừa bị admin xoá tay (how = "ban" | "kick") hoặc bị xoá bằng
+    lệnh /ban (how = "command"). Xoá người đó ở mọi nhóm rồi ghi manual logs.
+
+    Xoá tay trong Telegram chỉ lan sang nhóm khác khi công tắc ban_tay_moi_nhom
+    bật, bot không tạm ngưng và không ở chế độ thử - ngưng là ngưng hẳn. Khi
+    đó manual logs ghi rõ là CHƯA xoá ở nhóm khác và đưa sẵn lệnh /ban. Còn
+    lệnh /ban là admin ra lệnh trực tiếp nên luôn chạy.
+
+    Trả về (nhóm đã xoá, nhóm được miễn, nhóm không xoá được).
+    """
+    db, cfg = _db(context), _cfg(context)
+    now = time.time()
+    if how != "command":
+        if _vua_xoa_tay.get(uid, 0) > now - VUA_BAN_GIAY:
+            return [], [], []
+        _vua_xoa_tay[uid] = now
+        if len(_vua_xoa_tay) > 5000:
+            for u in [u for u, t in _vua_xoa_tay.items() if t < now - VUA_BAN_GIAY]:
+                _vua_xoa_tay.pop(u, None)
+    if chat_id:
+        await db.forget_member(chat_id, uid)
+        _theo_doi.quen(chat_id, uid)
+
+    ghi_chu = ""
+    if how != "command":
+        if not await control.get_flag(db, cfg, "ban_tay_moi_nhom"):
+            ghi_chu = f"Công tắc “{control.CONG_TAC['ban_tay_moi_nhom']}” đang TẮT"
+        elif (await control.is_paused(db))[0]:
+            ghi_chu = "Bot đang tạm ngưng"
+        elif await control.effective_action(db, cfg) == "report":
+            ghi_chu = "Bot đang ở chế độ thử (report)"
+
+    xong: list[int] = []
+    mien: list[int] = []
+    loi: list[int] = []
+    if not ghi_chu:
+        # Tin họ kịp gửi ở nhóm khác trong lúc đang đuổi: scan() chỉ xoá.
+        _vua_ban[uid] = now
+        xong, mien, loi = await _ban_moi_nhom(
+            context, uid, 0 if how == "command" else chat_id, name or str(uid),
+            chi_moi_ra=(how == "kick"),
+        )
+
+    tong = len(xong) + (0 if how == "command" else 1)
+    await db.log_manual_ban(
+        chat_id, uid, chat_title=chat_title, name=name, admin_id=admin_id,
+        admin_name=admin_name, how=how, groups=tong,
+    )
+    log.info(
+        "Admin %s (%s) xoá tay %s (%s) ở %s [%s] -> bot xoá thêm ở %d nhóm%s.",
+        admin_name, admin_id, name, uid, chat_title or chat_id or "chat riêng", how,
+        len(xong), f" ({ghi_chu})" if ghi_chu else "",
+    )
+    await _send_log(context, log_channels.MANUAL, log_channels.manual_log_text(
+        group=chat_title, group_id=chat_id, name=name, username=username, uid=uid,
+        admin=admin_name, admin_id=admin_id, how=how,
+        removed=len(xong), exempt=len(mien), failed=len(loi),
+        note=log_channels.not_propagated_note(ghi_chu, uid) if ghi_chu else "",
+    ))
+    return xong, mien, loi
+
+
+async def on_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin ban/xoá ai đó trong Telegram -> bot lấy ID và xoá ở MỌI nhóm.
+
+    Cần bot là admin của nhóm (Telegram chỉ gửi cập nhật thành viên cho admin)
+    và CHAT_MEMBER trong allowed_updates (xem __main__.py).
+    """
+    upd = update.chat_member
+    if upd is None or upd.chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP):
+        return
+    old, new = upd.old_chat_member, upd.new_chat_member
+    actor, target = upd.from_user, new.user
+    if actor is None or target is None:
+        return
+    how = log_channels.manual_removal(
+        old_status=old.status, old_is_member=bool(getattr(old, "is_member", False)),
+        new_status=new.status,
+        actor_id=actor.id, actor_is_bot=actor.is_bot,
+        target_id=target.id, target_is_bot=target.is_bot,
+        bot_id=context.bot.id,
+    )
+    if how is None:
+        return
+    await _xu_ly_xoa_tay(
+        context, chat_id=upd.chat.id, chat_title=upd.chat.title or "", uid=target.id,
+        name=target.full_name or "", username=target.username or "",
+        admin_id=actor.id, admin_name=actor.full_name or "", how=how,
+    )
 
 
 # Một lần hốt ổ đuổi tối đa bấy nhiêu tài khoản. Chiến dịch lớn nhất đo được
@@ -1229,7 +1386,9 @@ async def _xet_trung_lap(
             f"{_link_tin(msg.chat, msg.message_id) or msg.message_id}"
         )
     hanh_dong = "report" if che_do == "report" else ("delete" if xoa else "nghi trùng")
-    await _report(context, msg.chat, msg, Verdict(reasons=[ly_do]), hanh_dong)
+    await _report(
+        context, msg.chat, msg, Verdict(reasons=[ly_do]), hanh_dong, kind=log_channels.SOURCE
+    )
     return "xoa" if xoa else "giong"
 
 
@@ -1701,17 +1860,12 @@ async def on_service(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                     n, msg.chat.title or msg.chat_id, captcha.CUA_SO_DOT_VAO,
                     cfg.captcha_auto_minutes,
                 )
-                if cfg.log_chat_id:
-                    try:
-                        await context.bot.send_message(
-                            cfg.log_chat_id,
-                            f"🔐 <b>{html.escape(msg.chat.title or str(msg.chat_id))}</b>: "
-                            f"{n} người vào trong {captcha.CUA_SO_DOT_VAO}s → tự bật captcha "
-                            f"{cfg.captcha_auto_minutes} phút.",
-                            parse_mode="HTML",
-                        )
-                    except TelegramError:
-                        pass
+                await _send_log(
+                    context, log_channels.BOT,
+                    f"🔐 <b>{html.escape(msg.chat.title or str(msg.chat_id))}</b>: "
+                    f"{n} người vào trong {captcha.CUA_SO_DOT_VAO}s → tự bật captcha "
+                    f"{cfg.captcha_auto_minutes} phút.",
+                )
         if not bat_captcha and tam.get(msg.chat_id, 0) > time.time():
             bat_captcha = True
 
@@ -2236,6 +2390,110 @@ async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             failed += 1
     tail = f" ({failed} nhóm không gỡ được)" if failed else ""
     await _quiet_reply(update, context, f"Đã gỡ chặn <code>{uid}</code> ở {ok} nhóm{tail}.")
+
+
+async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/ban <id | @user | reply> — xoá ngay một người khỏi MỌI nhóm, ghi manual logs.
+
+    Dùng khi bot chưa xoá kịp: spam lọt luật, hoặc admin đã xoá tay ở một nhóm
+    mà bot chưa lan sang nhóm khác (công tắc tắt, đang tạm ngưng...). Gõ trong
+    nhóm kèm reply thì xoá luôn tin được reply.
+    """
+    if not await _require_admin(update, context):
+        return
+    msg = update.effective_message
+    if not await _managed_groups(context):
+        await _quiet_reply(update, context, "Chưa đăng ký nhóm nào. Dùng /set_group")
+        return
+    ids, hong = await _parse_ids(update, context)
+    # ID âm là kênh/nhóm; tài khoản hệ thống (Channel_Bot của tin kênh, admin
+    # ẩn danh) thì không phải người thật - ban vào đó là ban nhầm cả loạt.
+    khong_hop = [i for i in ids if i <= 0 or i in log_channels.SYSTEM_ACCOUNTS]
+    ids = [i for i in ids if i not in khong_hop]
+    loi_them = ""
+    if khong_hop:
+        loi_them += (
+            "\n\n⚠️ Bỏ qua kênh / tài khoản hệ thống: "
+            + ", ".join(f"<code>{i}</code>" for i in khong_hop)
+            + ". Chặn kênh thì dùng <code>/block_user</code>."
+        )
+    if hong:
+        loi_them += (
+            f"\n\n⚠️ Không tra được: {', '.join(f'<code>{html.escape(h)}</code>' for h in hong)}"
+            "\nTelegram không cho bot tra @username của người thường. Reply vào tin "
+            "của họ rồi gõ <code>/ban</code>, hoặc dùng ID."
+        )
+    if not ids:
+        await _quiet_reply(
+            update, context,
+            "Dùng: <code>/ban 123456789</code>, <code>/ban @nick</code>, hoặc reply vào "
+            "tin của người đó rồi gõ <code>/ban</code>.\n"
+            "Người đó bị xoá khỏi <b>mọi nhóm</b> bot đang quản lý." + loi_them,
+        )
+        return
+
+    trong_nhom = msg.chat.type != ChatType.PRIVATE
+    goc = msg.reply_to_message
+    ten_cua: dict[int, tuple[str, str]] = {}
+    if goc is not None and goc.from_user is not None:
+        ten_cua[goc.from_user.id] = (goc.from_user.full_name or "", goc.from_user.username or "")
+        if trong_nhom and goc.from_user.id in ids:
+            with contextlib.suppress(TelegramError):
+                await goc.delete()
+
+    admin = update.effective_user
+    dong: list[str] = []
+    for uid in ids:
+        ten, at = ten_cua.get(uid, ("", ""))
+        xong, mien, loi = await _xu_ly_xoa_tay(
+            context, chat_id=msg.chat_id if trong_nhom else 0,
+            chat_title=(msg.chat.title or "") if trong_nhom else "",
+            uid=uid, name=ten, username=at,
+            admin_id=admin.id if admin else 0,
+            admin_name=(admin.full_name or "") if admin else "",
+            how="command",
+        )
+        ai = f"<b>{html.escape(ten)}</b> (<code>{uid}</code>)" if ten else f"<code>{uid}</code>"
+        phu = []
+        if mien:
+            phu.append(f"miễn {len(mien)} nhóm")
+        if loi:
+            phu.append(f"không xoá được ở {len(loi)} nhóm")
+        dong.append(
+            f"🔨 {ai}: đã xoá ở <b>{len(xong)}</b> nhóm"
+            + (f" ({', '.join(phu)})" if phu else "")
+        )
+    await _quiet_reply(
+        update, context,
+        "\n".join(dong) + "\n<i>Đã ghi vào manual logs. Gỡ: /unban &lt;id&gt;</i>" + loi_them,
+    )
+
+
+async def cmd_manual_bans(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/manual_bans — admin đã tự tay xoá những ai (cả bằng Telegram lẫn /ban)."""
+    if not await _require_admin(update, context):
+        return
+    rows = await _db(context).recent_manual_bans(15)
+    if not rows:
+        await _quiet_reply(update, context, "Chưa có lượt admin xoá tay nào.")
+        return
+    ra = ["👮 <b>Admin xoá tay gần đây</b>\n"]
+    for ts, chat_id, chat_title, uid, name, admin_id, admin_name, how, so_nhom in rows:
+        khi = datetime.fromtimestamp(ts).strftime("%H:%M %d/%m")
+        ai = html.escape(name) if name else "?"
+        noi = html.escape(chat_title) if chat_title else (
+            f"<code>{chat_id}</code>" if chat_id else "chat riêng"
+        )
+        boi = "admin ẩn danh" if admin_id == log_channels.ANONYMOUS_ADMIN else (
+            html.escape(admin_name) if admin_name else f"<code>{admin_id}</code>"
+        )
+        ra.append(
+            f"• {khi} — {ai} (<code>{uid}</code>)\n"
+            f"   {log_channels.HOW.get(how, how)} · {noi} · bởi {boi} · "
+            f"xoá ở {so_nhom} nhóm"
+        )
+    ra.append("\nGỡ một người ở mọi nhóm: <code>/unban &lt;user_id&gt;</code> (nhắn riêng bot)")
+    await _quiet_reply(update, context, "\n".join(ra))
 
 
 async def _parse_ids(
@@ -4462,6 +4720,12 @@ _HELP_TEXT = """📖 <b>Hướng dẫn</b>
 /status — trạng thái từng nhóm · /check — reply một tin để xem bot nghĩ gì
 /who &lt;id | @user | reply&gt; — acc này có được miễn không, ở nhóm nào, bị ban chưa
 
+<b>Khi bot chưa xoá kịp</b>
+/ban &lt;id | @user | reply&gt; — xoá người đó khỏi MỌI nhóm, ghi vào manual logs
+/manual_bans — admin đã tự tay xoá những ai
+Admin ban/xoá ai ngay trong Telegram thì bot cũng tự xoá người đó ở mọi nhóm
+(công tắc “Admin xoá tay là xoá ở mọi nhóm” trong ⚙️)
+
 <b>Khi ban oan</b>
 /undo — gỡ lượt ban vừa rồi (bot ghi nhớ, tự tắt luật hay bắt sai)
 /unban &lt;id&gt; · /trust &lt;id&gt; — tin cậy hoàn toàn, bỏ qua mọi luật
@@ -4584,6 +4848,8 @@ _OWNER_CMDS = [
     BotCommand("who", "👤 Acc này được đối xử ra sao? (id/@/reply)"),
     BotCommand("undo", "↩️ Gỡ lượt ban vừa rồi"),
     BotCommand("unban", "🔓 Gỡ chặn theo ID"),
+    BotCommand("ban", "🔨 Xoá một người khỏi mọi nhóm (id/@/reply)"),
+    BotCommand("manual_bans", "👮 Admin đã xoá tay những ai"),
     BotCommand("trust", "🤝 Tin cậy hoàn toàn (reply/ID)"),
     BotCommand("allow_content", "✅ Tha nội dung hay đăng lại (reply)"),
     BotCommand("add_word", "🚫 Cấm cụm từ"),
@@ -4612,6 +4878,7 @@ _GROUP_ADMIN_CMDS = [
     BotCommand("check", "Thử một tin nhắn (reply)"),
     BotCommand("who", "Acc này được đối xử ra sao? (id/@/reply)"),
     BotCommand("undo", "Gỡ lượt ban vừa rồi"),
+    BotCommand("ban", "Xoá khỏi mọi nhóm (reply/ID)"),
     BotCommand("add_word", "Cấm cụm từ ở nhóm này"),
     BotCommand("add_user", "Thêm acc seeding (reply/ID)"),
     BotCommand("add_link", "Cho phép domain ở nhóm này"),
@@ -4651,8 +4918,43 @@ async def _clear_admin_menu(bot, user_id: int) -> None:
         pass
 
 
-async def _check_log_chat(app: Application) -> bool:
-    """Kiểm tra LOG_CHAT_ID ngay lúc khởi động, báo rõ nếu không dùng được.
+async def _check_log_chats(app: Application) -> dict[str, bool | None]:
+    """Kiểm tra cả ba kênh log lúc khởi động.
+
+    Trả về {loại: True gửi được / False lỗi / None không có kênh riêng}.
+    Hai loại cùng một chat_id thì chỉ kiểm tra một lần.
+    """
+    cfg: Config = app.bot_data["cfg"]
+    kq: dict[str, bool | None] = {}
+    da_kiem: dict[int, bool] = {}
+    for kind in log_channels.ALL:
+        if not log_channels.has_own_channel(cfg, kind):
+            kq[kind] = None
+            continue
+        cid = log_channels.channel_for(cfg, kind)
+        if cid not in da_kiem:
+            da_kiem[cid] = await _check_log_chat(app, cid, log_channels.ENV_NAMES[kind])
+        kq[kind] = da_kiem[cid]
+    return kq
+
+
+def _dong_logs(cfg: Config, kq: dict[str, bool | None]) -> str:
+    """Dòng tóm tắt "Logs: ..." in lúc khởi động."""
+    if not any(log_channels.has_own_channel(cfg, k) for k in log_channels.ALL):
+        return "Logs: ✗ chưa đặt LOG_CHAT_ID — chỉ ghi ra màn hình"
+    phan = []
+    for kind in log_channels.ALL:
+        ok = kq.get(kind)
+        if ok is None:
+            dau = "→ bot logs" if kind != log_channels.BOT and cfg.log_chat_id else "✗ chưa đặt"
+        else:
+            dau = "✓" if ok else "✗ xem lỗi ở trên"
+        phan.append(f"{kind} {dau}")
+    return "Logs: " + " · ".join(phan)
+
+
+async def _check_log_chat(app: Application, cid: int, bien: str = "LOG_CHAT_ID") -> bool:
+    """Kiểm tra một kênh log ngay lúc khởi động, báo rõ nếu không dùng được.
 
     Không kiểm tra thì lỗi chỉ lộ ra khi có vi phạm đầu tiên - lúc đó log
     đã mất và người dùng không biết vì sao.
@@ -4660,42 +4962,37 @@ async def _check_log_chat(app: Application) -> bool:
     Trả về True nếu gửi log được. Lúc chạy tốt thì im lặng để dòng tóm tắt ở
     _post_init lo phần hiển thị; chỉ nói nhiều khi có trục trặc.
     """
-    cfg: Config = app.bot_data["cfg"]
-    if not cfg.log_chat_id:
-        return False
-
-    cid = cfg.log_chat_id
     try:
         chat = await app.bot.get_chat(cid)
     except TelegramError as exc:
         if "not found" in str(exc).lower():
             log.error(
-                "LOG_CHAT_ID=%s: KHÔNG GỬI ĐƯỢC LOG — 'Chat not found'.\n"
+                "%s=%s: KHÔNG GỬI ĐƯỢC LOG — 'Chat not found'.\n"
                 "  Telegram báo vậy khi bot CHƯA ở trong chat đó (không phải do sai ID).\n"
                 "  Cách sửa: mở kênh/nhóm log → Thêm thành viên → thêm chính con bot này\n"
                 "  → cấp quyền admin (kênh cần quyền 'Post Messages').\n"
                 "  Nếu là kênh vừa tạo, nhớ bấm Lưu sau khi cấp quyền.",
-                cid,
+                bien, cid,
             )
         else:
-            log.error("LOG_CHAT_ID=%s: không truy cập được — %s", cid, exc)
+            log.error("%s=%s: không truy cập được — %s", bien, cid, exc)
         return False
 
     # Truy cập được rồi, nhưng còn phải gửi được.
     try:
         me = await app.bot.get_chat_member(cid, app.bot.id)
         if me.status == ChatMemberStatus.LEFT:
-            log.error("LOG_CHAT_ID=%s (%r): bot đã rời khỏi đây, thêm lại đi.", cid, chat.title)
+            log.error("%s=%s (%r): bot đã rời khỏi đây, thêm lại đi.", bien, cid, chat.title)
             return False
         if chat.type == ChatType.CHANNEL and me.status != ChatMemberStatus.ADMINISTRATOR:
             log.error(
-                "LOG_CHAT_ID=%s (%r): bot chưa là admin của kênh nên không đăng bài được. "
+                "%s=%s (%r): bot chưa là admin của kênh nên không đăng bài được. "
                 "Cấp quyền admin kèm 'Post Messages'.",
-                cid, chat.title,
+                bien, cid, chat.title,
             )
             return False
     except TelegramError as exc:
-        log.warning("LOG_CHAT_ID=%s: không kiểm tra được quyền — %s", cid, exc)
+        log.warning("%s=%s: không kiểm tra được quyền — %s", bien, cid, exc)
 
     return True
 
@@ -4818,8 +5115,8 @@ async def _post_init(app: Application) -> None:
     db: Storage = app.bot_data["db"]
     # Ba việc độc lập, chạy song song. Mỗi cái là vài lượt gọi Telegram; nối
     # đuôi nhau thì mỗi lần khởi động mất thêm vài giây vô ích.
-    me, log_ok, _ = await asyncio.gather(
-        app.bot.get_me(), _check_log_chat(app), _setup_commands(app)
+    me, log_kq, _ = await asyncio.gather(
+        app.bot.get_me(), _check_log_chats(app), _setup_commands(app)
     )
 
     log.info("Bot: @%s : on  (%s)", me.username, cfg.action)
@@ -4838,12 +5135,7 @@ async def _post_init(app: Application) -> None:
         log.info("Services: %s", " · ".join(f"{ten} {'✓' if ok else '✗'}" for ten, ok in dich_vu))
 
     # --- Logs ---------------------------------------------------------------
-    if log_ok:
-        log.info("Logs: OK ✓")
-    elif not cfg.log_chat_id:
-        log.info("Logs: ✗ chưa đặt LOG_CHAT_ID — chỉ ghi ra màn hình")
-    else:
-        log.info("Logs: ✗ xem lỗi ở trên")
+    log.info(_dong_logs(cfg, log_kq))
 
     # --- Nhóm đang quản lý ---------------------------------------------------
     raw = await db.get_setting("home_group")
@@ -5010,6 +5302,9 @@ def build_application(cfg: Config) -> Application:
     app.add_handler(CommandHandler("campaigns", cmd_campaigns))
     app.add_handler(CommandHandler("learned", cmd_learned))
     app.add_handler(CommandHandler("unban", cmd_unban))
+    # Admin xoá tay -> manual logs
+    app.add_handler(CommandHandler("ban", cmd_ban))
+    app.add_handler(CommandHandler("manual_bans", cmd_manual_bans))
     # Acc seeding
     app.add_handler(CommandHandler("add_user", cmd_adduser))
     app.add_handler(CommandHandler("delete_user", cmd_deluser))
@@ -5090,6 +5385,10 @@ def build_application(cfg: Config) -> Application:
     )
     app.add_handler(
         ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER), group=1
+    )
+    # Admin ban/xoá ai đó ngay trong Telegram -> xoá ở mọi nhóm, ghi manual logs.
+    app.add_handler(
+        ChatMemberHandler(on_chat_member, ChatMemberHandler.CHAT_MEMBER), group=1
     )
 
     app.add_error_handler(on_error)
