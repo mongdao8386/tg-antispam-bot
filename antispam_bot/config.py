@@ -45,6 +45,17 @@ def _id_list(name: str) -> set[int]:
     return out
 
 
+def _chat_id(name: str) -> int | None:
+    """Một chat_id (kênh/nhóm log). Trống = không dùng."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise SystemExit(f"{name} phải là số, nhận được: {raw!r}") from exc
+
+
 def _service_kinds(name: str, default: str) -> set[str]:
     """Đọc danh sách nhóm tin dịch vụ cần xoá. Chấp nhận 'all', 'none', hoặc liệt kê."""
     raw = os.getenv(name)
@@ -111,7 +122,14 @@ def _domain_list(name: str, default: str) -> set[str]:
 class Config:
     token: str
     owner_ids: set[int] = field(default_factory=set)
+    # Ba kênh log, tách riêng cho dễ quản lý (xem nhatky.py):
+    #   LOG_CHAT_ID         - bot logs: bot tự xử lý spam (như trước)
+    #   SOURCE_LOG_CHAT_ID  - source logs: bot xoá ảnh/video trùng ở nhóm tài nguyên
+    #   MANUAL_LOG_CHAT_ID  - manual logs: admin tự tay xoá người
+    # Hai kênh sau để trống thì dùng chung LOG_CHAT_ID.
     log_chat_id: int | None = None
+    source_log_chat_id: int | None = None
+    manual_log_chat_id: int | None = None
 
     action: str = "ban"
     mute_seconds: int = 86400
@@ -177,6 +195,9 @@ class Config:
 
     # Ban ở một nhóm thì đuổi luôn khỏi mọi nhóm đang quản lý.
     ban_all_groups: bool = True
+    # Admin tự tay xoá (ban/kick) ai ở một nhóm thì bot lấy ID người đó và
+    # xoá luôn ở mọi nhóm đang quản lý, ghi vào manual logs.
+    ban_tay_moi_nhom: bool = True
 
     # Phanh tự động: ban quá nhiều trong thời gian ngắn thường là dấu hiệu một
     # luật mới đang bắt oan hàng loạt, chứ không phải bị tấn công thật.
@@ -232,18 +253,12 @@ class Config:
         if action not in VALID_ACTIONS:
             raise SystemExit(f"ACTION phải là một trong {VALID_ACTIONS}, nhận được: {action!r}")
 
-        log_chat_raw = (os.getenv("LOG_CHAT_ID") or "").strip()
-        log_chat_id: int | None = None
-        if log_chat_raw:
-            try:
-                log_chat_id = int(log_chat_raw)
-            except ValueError as exc:
-                raise SystemExit(f"LOG_CHAT_ID phải là số, nhận được: {log_chat_raw!r}") from exc
-
         return cls(
             token=token,
             owner_ids=_id_list("OWNER_IDS"),
-            log_chat_id=log_chat_id,
+            log_chat_id=_chat_id("LOG_CHAT_ID"),
+            source_log_chat_id=_chat_id("SOURCE_LOG_CHAT_ID"),
+            manual_log_chat_id=_chat_id("MANUAL_LOG_CHAT_ID"),
             action=action,
             mute_seconds=_int("MUTE_SECONDS", 86400),
             new_member_hours=_int("NEW_MEMBER_HOURS", 24),
@@ -276,6 +291,7 @@ class Config:
             tu_hoc=_bool("TU_HOC", True),
             tu_hoc_nguong=_int("TU_HOC_NGUONG", 5),
             ban_all_groups=_bool("BAN_ALL_GROUPS", True),
+            ban_tay_moi_nhom=_bool("BAN_TAY_MOI_NHOM", True),
             brake_limit=_int("BRAKE_LIMIT", 5),
             brake_window=_int("BRAKE_WINDOW", 60),
             scan_qr=_bool("SCAN_QR", True),

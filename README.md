@@ -303,7 +303,7 @@ Hai mức:
 | **Giống** | Vân tay lệch 1–5 bit (`CHONG_TRUNG_LECH`) — ảnh chụp lại, cắt nhẹ, hai tấm chụp liền nhau | **Không xoá**, reply thẳng vào tin đó ("giống ~95% bản đã đăng…") để admin xem tay |
 
 Tin "giống" vẫn ở lại nhóm nên vẫn được ghi nhớ: ai đăng lại đúng tấm đó thì bị xoá.
-Reply nghi trùng không tự xoá, và có cả link trong `LOG_CHAT_ID` để soát lần lượt.
+Reply nghi trùng không tự xoá, và có cả link trong source logs (xem *Ba kênh log*) để soát lần lượt.
 
 Video: vân tay ba khung ở 10%, 50%, 90% thời lượng, lấy khung lệch nhiều nhất, thời
 lượng lệch không quá 1 giây. Video quay lại ở cỡ khác thường lệch 2–4 bit nên rơi vào
@@ -410,6 +410,51 @@ Bảo từng acc seeding mở chat riêng với bot rồi bấm **Start** một 
 bot. Muốn bot tự lọc thì dùng `/scan_accounts` — nó đếm số nhóm chung, acc có mặt ở
 2/3 số nhóm trở lên mới coi là của bạn.
 
+## Ba kênh log
+
+Trước đây mọi thứ đổ chung một kênh. Nay tách ba, mỗi kênh một việc:
+
+| Kênh | Biến trong `.env` | Ghi gì |
+|---|---|---|
+| **Bot logs** | `LOG_CHAT_ID` | bot tự xử lý spam: ban, xoá, captcha tự bật — như trước |
+| **Source logs** | `SOURCE_LOG_CHAT_ID` | bot xoá ảnh/video đăng lại (hoặc nghi trùng) ở nhóm tài nguyên — **gửi kèm luôn tấm ảnh/video đó** |
+| **Manual logs** | `MANUAL_LOG_CHAT_ID` | admin tự tay xoá ai: ban/xoá trong Telegram, hoặc lệnh `/ban` |
+
+Để trống `SOURCE_LOG_CHAT_ID` / `MANUAL_LOG_CHAT_ID` thì dùng chung `LOG_CHAT_ID` — cài đặt
+cũ không phải sửa gì. Bot phải là admin ở từng kênh (kênh cần quyền *Post Messages*). Lúc
+khởi động bot soát cả ba và in một dòng, ví dụ `Logs: bot ✓ · source ✓ · manual → bot logs`.
+
+## Admin xoá tay → bot xoá ở mọi nhóm
+
+Bot bắt không kịp, admin tự tay ban/xoá một người ở nhóm A bằng app Telegram như bình
+thường. Bot thấy ngay, lấy ID người đó và **xoá luôn ở mọi nhóm còn lại**, rồi ghi vào
+manual logs: ai bị xoá (bấm tên là mở hồ sơ), ID, ở nhóm nào, admin nào, xoá thêm ở mấy nhóm.
+
+- Admin **ban** → nhóm khác cũng ban. Admin chỉ **xoá (mời ra)** → nhóm khác cũng chỉ mời
+  ra, vào lại được.
+- Admin, acc seeding, người tin cậy ở nhóm khác vẫn được miễn — log ghi rõ miễn mấy nhóm.
+- Bot khác (bot captcha…) mời người ra **không** tính, chỉ người là admin mới tính. Admin
+  ẩn danh vẫn tính.
+- Lượt ban dây chuyền của chính bot không bị coi là xoá tay (không lặp vô tận); admin ban
+  cùng một người ở hai nhóm liền tay thì chỉ chạy một lần.
+- Lượt xoá tay **không** tính vào phanh tự động, `/last_bans` hay `/undo` — admin xoá
+  10 người liền không làm bot tự phanh.
+
+**Khi bot chưa xoá kịp** — công tắc *Admin xoá tay là xoá ở mọi nhóm* đang tắt, bot đang
+tạm ngưng, hoặc đang ở chế độ thử (`report`) — manual logs ghi rõ là **chưa** xoá ở nhóm
+khác và đưa sẵn lệnh để admin xoá:
+
+```
+/ban 123456789
+```
+
+Hoặc `/ban @nick`, hoặc reply vào tin của người đó rồi gõ `/ban` (xoá luôn tin được
+reply). Lệnh này luôn chạy, xoá ở **mọi nhóm**, cũng ghi vào manual logs. `/manual_bans`
+xem lại 15 lượt xoá tay gần nhất. Gỡ ở mọi nhóm: nhắn riêng bot `/unban <id>`.
+
+Cần bot là admin ở mọi nhóm — Telegram chỉ báo chuyện ai bị ban/xoá cho admin. Tắt bằng
+`BAN_TAY_MOI_NHOM=false` hoặc trong ⚙️ Công tắc.
+
 ## Sao lưu
 
 Whitelist, acc seeding, từ cấm, bộ nhớ chiến dịch, những gì bot đã học — tất cả nằm
@@ -417,7 +462,7 @@ trong một file `antispam.db`. Mỗi ngày bot tự chép nó sang `backup/anti
 (dùng `VACUUM INTO` nên không cần dừng bot), giữ 14 bản gần nhất. Mất máy thì chép file
 mới nhất về là chạy tiếp.
 
-## Tự xoá tin nhắn dịch vụ## Tự xoá tin nhắn dịch vụ
+## Tự xoá tin nhắn dịch vụ
 
 Những dòng chữ xám do Telegram tự sinh (*"X đã tham gia nhóm"*, *"X đã rời nhóm"*,
 *"X đã ghim một tin nhắn"*…) được bot xoá luôn để nhóm sạch. Cấu hình bằng
@@ -472,7 +517,8 @@ Copy `.env.example` thành `.env` rồi điền `BOT_TOKEN` lấy từ [@BotFath
    và *Restrict members* (cần cho captcha).
 2. Trong @BotFather chạy `/setprivacy` → chọn bot → **Disable**. Không tắt privacy mode
    thì bot chỉ nhìn thấy lệnh, không đọc được tin nhắn thường và sẽ không lọc được gì.
-3. Gõ `/id` trong nhóm để lấy `chat_id` và `user_id` — điền vào `OWNER_IDS`, `LOG_CHAT_ID`.
+3. Gõ `/id` trong nhóm để lấy `chat_id` và `user_id` — điền vào `OWNER_IDS`, `LOG_CHAT_ID`
+   (và `SOURCE_LOG_CHAT_ID`, `MANUAL_LOG_CHAT_ID` nếu muốn tách kênh log).
 
 ## Cấu hình
 
@@ -487,7 +533,8 @@ Toàn bộ nằm trong `.env` (xem mô tả từng dòng trong `.env.example`). 
 - `WHITELIST_DOMAINS` — các domain được phép. Áp dụng cho cả link trong QR.
 - `SCAN_QR` / `QR_MAX_BYTES` — bật/tắt quét QR và giới hạn dung lượng ảnh tải về.
 - `DELETE_SERVICE_MESSAGES` — tin dịch vụ nào cần tự xoá (xem mục riêng ở trên).
-- `LOG_CHAT_ID` — kênh/nhóm riêng để nhận log chi tiết từng lượt xử lý.
+- `LOG_CHAT_ID` / `SOURCE_LOG_CHAT_ID` / `MANUAL_LOG_CHAT_ID` — ba kênh log (xem *Ba kênh log*).
+- `BAN_TAY_MOI_NHOM` — admin xoá tay ở một nhóm thì bot xoá ở mọi nhóm (mặc định bật).
 
 Ai **không bao giờ** bị đụng tới: admin nhóm, `OWNER_IDS`, người được `/trust`,
 bot khác, admin ẩn danh, và bài đăng tự động từ kênh liên kết.
@@ -517,7 +564,7 @@ của lệnh gõ tay**, nên hai đường không bao giờ lệch nhau.
 phản hồi tự xoá sau 20 giây; người không phải admin gõ lệnh thì lệnh bị xoá luôn.
 
 Menu lệnh của Telegram được phân quyền để nhóm luôn im lặng: thành viên thường **không
-thấy lệnh nào**, admin nhóm thấy 12 lệnh hay dùng, owner/bot admin thấy 24 trong chat riêng.
+thấy lệnh nào**, admin nhóm thấy 14 lệnh hay dùng, owner thấy 29 (bot admin 25) trong chat riêng.
 
 ## Kiểm thử
 
@@ -552,6 +599,7 @@ antispam_bot/
   anhhash.py    vân tay ảnh chịu được nén/thu nhỏ (pHash)
   trunglap.py   chống ảnh/video đăng lại trong một nhóm
   tuhoc.py      học từ những lần admin gỡ ban
+  log_channels.py  ba kênh log + nhận biết admin xoá tay
   captcha.py    captcha khi vào nhóm (phần logic thuần)
   menu.py       dựng menu nút bấm từ dữ liệu (không gọi Telegram)
   qrscan.py     giải mã QR trong ảnh (OpenCV, tuỳ chọn)
@@ -568,6 +616,7 @@ tests/
   test_trunglap.py  ảnh/video đăng lại: vân tay, database, xoá / reply nghi trùng
   test_captcha.py
   test_menu.py
+  test_log_channels.py  ba kênh log, admin xoá tay, lệnh /ban
 ```
 
 ## Bot chạy nhưng không thấy làm gì?
