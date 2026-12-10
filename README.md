@@ -455,6 +455,31 @@ xem lại 15 lượt xoá tay gần nhất. Gỡ ở mọi nhóm: nhắn riêng 
 Cần bot là admin ở mọi nhóm — Telegram chỉ báo chuyện ai bị ban/xoá cho admin. Tắt bằng
 `BAN_TAY_MOI_NHOM=false` hoặc trong ⚙️ Công tắc.
 
+## Giờ mở / đóng nhóm
+
+Mỗi ngày mở nhóm buổi sáng, đóng buổi tối. Nhắn riêng bot một lần:
+
+```
+/schedule 11:00 23:00
+```
+
+- **Đóng** = tắt hết quyền của thành viên (admin vẫn nhắn được).
+- **Mở** = bật đúng bộ quyền nhóm dùng: *gửi tin nhắn, ảnh, video, tin nhắn video*. Nhạc,
+  tin thoại, file, sticker/GIF, link xem trước, bình chọn… vẫn tắt.
+- **Đến giờ bot hỏi trước**: nhắn riêng owner một câu kèm hai nút — *Đóng ngay* hoặc
+  *Không đóng hôm nay*. Không ai bấm sau 10 phút thì bot **tự làm** (tắt công tắc
+  *Lịch đóng/mở: không ai bấm thì tự làm* trong ⚙️ thì giữ nguyên). Owner chưa bấm Start
+  với bot thì câu hỏi gửi vào bot logs. Kết quả (đóng được mấy nhóm, nhóm nào lỗi và vì
+  sao) ghi vào bot logs.
+- **Đóng / mở tay** bất cứ lúc nào: `/close_group`, `/open_group`, hoặc menu → 🕐. Nhắn
+  riêng = mọi nhóm theo lịch; gõ trong một nhóm = chỉ nhóm đó; kèm chat_id = các nhóm đó.
+- **Nhóm không theo lịch** (nhóm mở 24/24): gõ `/schedule off` ngay trong nhóm đó.
+- `/schedule` xem lịch và lần đóng/mở gần nhất · `/schedule off` / `on` tắt / bật lịch.
+
+Giờ tính theo giờ Việt Nam, lịch lưu trong database nên khởi động lại không mất. Bot cần
+quyền *Ban users* (cấm/hạn chế thành viên) ở mỗi nhóm. Người mới qua captcha lúc nhóm
+đang đóng vẫn nhắn được bình thường khi nhóm mở lại.
+
 ## Sao lưu
 
 Whitelist, acc seeding, từ cấm, bộ nhớ chiến dịch, những gì bot đã học — tất cả nằm
@@ -535,6 +560,7 @@ Toàn bộ nằm trong `.env` (xem mô tả từng dòng trong `.env.example`). 
 - `DELETE_SERVICE_MESSAGES` — tin dịch vụ nào cần tự xoá (xem mục riêng ở trên).
 - `LOG_CHAT_ID` / `SOURCE_LOG_CHAT_ID` / `MANUAL_LOG_CHAT_ID` — ba kênh log (xem *Ba kênh log*).
 - `BAN_TAY_MOI_NHOM` — admin xoá tay ở một nhóm thì bot xoá ở mọi nhóm (mặc định bật).
+- `LICH_TU_LAM` — giờ mở/đóng nhóm: không ai bấm sau 10 phút thì tự làm (mặc định bật).
 
 Ai **không bao giờ** bị đụng tới: admin nhóm, `OWNER_IDS`, người được `/trust`,
 bot khác, admin ẩn danh, và bài đăng tự động từ kênh liên kết.
@@ -554,6 +580,7 @@ lại đâu.*
 | 📡 Chiến dịch | Bot đang coi những gì là chiến dịch rải |
 | 🧠 Đã học | Bot học được gì từ những lần bạn gỡ ban |
 | 📋 / ↩️ | Ban gần đây / gỡ lượt vừa rồi |
+| 🕐 Giờ mở/đóng | Xem lịch, đóng / mở mọi nhóm ngay, bật / tắt lịch |
 | ⏸ / 🧪 | Tạm ngưng / chuyển chế độ thử (chỉ ghi log, không ban) |
 
 Thêm bất kỳ thứ gì: bấm ➕, bot hỏi một câu, bạn trả lời là xong. Menu gọi **đúng hàm
@@ -564,7 +591,7 @@ của lệnh gõ tay**, nên hai đường không bao giờ lệch nhau.
 phản hồi tự xoá sau 20 giây; người không phải admin gõ lệnh thì lệnh bị xoá luôn.
 
 Menu lệnh của Telegram được phân quyền để nhóm luôn im lặng: thành viên thường **không
-thấy lệnh nào**, admin nhóm thấy 14 lệnh hay dùng, owner thấy 29 (bot admin 25) trong chat riêng.
+thấy lệnh nào**, admin nhóm thấy 17 lệnh hay dùng, owner thấy 32 (bot admin 28) trong chat riêng.
 
 ## Kiểm thử
 
@@ -600,6 +627,7 @@ antispam_bot/
   trunglap.py   chống ảnh/video đăng lại trong một nhóm
   tuhoc.py      học từ những lần admin gỡ ban
   log_channels.py  ba kênh log + nhận biết admin xoá tay
+  group_hours.py   giờ mở / đóng nhóm: bộ quyền, lịch, câu hỏi (không gọi Telegram)
   captcha.py    captcha khi vào nhóm (phần logic thuần)
   menu.py       dựng menu nút bấm từ dữ liệu (không gọi Telegram)
   qrscan.py     giải mã QR trong ảnh (OpenCV, tuỳ chọn)
@@ -617,6 +645,7 @@ tests/
   test_captcha.py
   test_menu.py
   test_log_channels.py  ba kênh log, admin xoá tay, lệnh /ban
+  test_group_hours.py   giờ mở / đóng nhóm, câu hỏi kèm nút, /close_group, /schedule
 ```
 
 ## Bot chạy nhưng không thấy làm gì?
