@@ -467,11 +467,13 @@ không gõ gì trong nhóm. Nhắn riêng bot một lần (hoặc /menu → 🕐
 - **Đóng** = tắt hết quyền của thành viên (admin vẫn nhắn được).
 - **Mở** = bật đúng bộ quyền nhóm dùng: *gửi tin nhắn, ảnh, video, tin nhắn video*. Nhạc,
   tin thoại, file, sticker/GIF, link xem trước, bình chọn… vẫn tắt.
-- **Đến giờ bot hỏi trước**: nhắn riêng owner một câu kèm hai nút — *Đóng ngay* hoặc
-  *Không đóng hôm nay*. Không ai bấm sau 10 phút thì bot **tự làm** (tắt công tắc
-  *Lịch đóng/mở: không ai bấm thì tự làm* trong ⚙️ thì giữ nguyên). Owner chưa bấm Start
-  với bot thì câu hỏi gửi vào bot logs. Kết quả (đóng được mấy nhóm, nhóm nào lỗi và vì
-  sao) ghi vào bot logs.
+- **Hỏi trước 10 phút, đúng giờ mới làm**: 22:50 bot nhắn riêng owner *"23:00 sẽ đóng
+  nhóm"* kèm nút *✅ Đồng ý, 23:00 đóng* · *✋ Không đóng hôm nay* · *🔒 Đóng ngay bây
+  giờ*. Đồng ý rồi vẫn đổi ý được. Đúng 23:00 mà không ai bấm thì bot **tự đóng** (tắt
+  công tắc *Lịch đóng/mở: không ai bấm thì tự làm* trong ⚙️ thì phải bấm ✅ mới đóng).
+  Owner chưa bấm Start với bot thì câu hỏi gửi vào bot logs. Kết quả (đóng được mấy
+  nhóm, nhóm nào lỗi và vì sao) ghi vào bot logs. VPS tự cập nhật đúng trong 10 phút đó
+  thì bot vẫn nhớ câu hỏi, đúng giờ vẫn làm.
 - **Từng nhóm bằng nút**: /menu → 🕐 → **📋 Từng nhóm** — danh sách tên nhóm kèm 🔓 đang
   mở / 🔒 đang đóng. Bấm một nhóm để đóng / mở riêng nhóm đó, hoặc bỏ chọn *Theo lịch*
   cho nhóm mở 24/24.
@@ -563,7 +565,7 @@ Toàn bộ nằm trong `.env` (xem mô tả từng dòng trong `.env.example`). 
 - `DELETE_SERVICE_MESSAGES` — tin dịch vụ nào cần tự xoá (xem mục riêng ở trên).
 - `LOG_CHAT_ID` / `SOURCE_LOG_CHAT_ID` / `MANUAL_LOG_CHAT_ID` — ba kênh log (xem *Ba kênh log*).
 - `BAN_TAY_MOI_NHOM` — admin xoá tay ở một nhóm thì bot xoá ở mọi nhóm (mặc định bật).
-- `LICH_TU_LAM` — giờ mở/đóng nhóm: không ai bấm sau 10 phút thì tự làm (mặc định bật).
+- `LICH_TU_LAM` — giờ mở/đóng nhóm: đúng giờ mà không ai bấm thì tự làm (mặc định bật).
 
 Ai **không bao giờ** bị đụng tới: admin nhóm, `OWNER_IDS`, người được `/trust`,
 bot khác, admin ẩn danh, và bài đăng tự động từ kênh liên kết.
