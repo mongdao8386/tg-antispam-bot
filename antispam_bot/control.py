@@ -68,6 +68,7 @@ CONG_TAC = {
     "scan_qr": "Quét mã QR",
     "ban_all_groups": "Ban là đuổi khỏi mọi nhóm",
     "ban_tay_moi_nhom": "Admin xoá tay là xoá ở mọi nhóm",
+    "xoa_tay_hoi": "Xoá tay: hỏi trước, chọn nhóm giữ lại",
     "block_phones": "Chặn số điện thoại lạ",
     "block_mentions": "Chặn @ không được phép",
     "block_fake_admin": "Chặn tên giả mạo admin",

@@ -149,11 +149,16 @@ def manual_log_text(
     exempt: int,
     failed: list[tuple[str, str]] | int,
     note: str = "",
+    kept: list[str] | tuple[str, ...] = (),
+    chosen_by: str = "",
 ) -> str:
     """Nội dung một tin ở manual logs.
 
     failed: [(tên nhóm, lỗi Telegram trả về)] - mỗi nhóm không xoá được ghi
     một dòng kèm lý do, để admin biết đúng nhóm nào cần sửa gì.
+    kept: tên các nhóm admin bỏ tick - giữ người này lại (xem kick_choice.py).
+    Có nhóm giữ lại thì nhóm còn tick bot chỉ mời ra.
+    chosen_by: ai chọn xoá ở đâu, hoặc "hết giờ" - để biết vì sao lại thế.
     """
     chi_tiet = failed if isinstance(failed, list) else []
     so_loi = len(failed) if isinstance(failed, list) else failed
@@ -167,6 +172,8 @@ def manual_log_text(
     )
     # Lệnh /ban xoá ở mọi nhóm; ban/kick tay thì nhóm gốc admin đã tự xoá.
     them = f"<b>{removed}</b> nhóm" if how == "command" else f"<b>{removed}</b> nhóm khác"
+    if kept and removed:
+        them += " — chỉ mời ra, vào lại được"
     phu = []
     if exempt:
         phu.append(f"miễn {exempt} nhóm: admin/seeding/tin cậy")
@@ -186,6 +193,13 @@ def manual_log_text(
         dong.append(f"   ✗ {html.escape(ten_nhom)}: {html.escape(ban_error_hint(loi))}")
     if len(chi_tiet) > 10:
         dong.append(f"   … và {len(chi_tiet) - 10} nhóm khác")
+    if kept:
+        ten = ", ".join(html.escape(k) for k in kept[:10])
+        if len(kept) > 10:
+            ten += f" và {len(kept) - 10} nhóm khác"
+        dong.append(f"🟢 Giữ lại ở: {ten}")
+    if chosen_by:
+        dong.append(f"Chọn bởi: {chosen_by}")
     if note:
         dong.append(note)
     dong.append(f"Gỡ ở mọi nhóm: <code>/unban {uid}</code> (nhắn riêng bot)")
