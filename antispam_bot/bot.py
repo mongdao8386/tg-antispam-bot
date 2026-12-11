@@ -15,6 +15,7 @@ import html
 import logging
 import os
 import re
+import secrets
 import sys
 import tempfile
 import time
@@ -55,8 +56,8 @@ from telegram.ext import (
 )
 
 from . import (
-    anhhash, captcha, control, group_hours, log_channels, menu, ngucanh, ocr, presets, qrscan,
-    raivai, trunglap, tuhoc, vantay,
+    anhhash, captcha, control, group_hours, kick_choice, log_channels, menu, ngucanh, ocr,
+    presets, qrscan, raivai, trunglap, tuhoc, vantay,
 )
 from .config import VALID_ACTIONS, Config
 from .detector import MessageFacts, Verdict, analyse
@@ -860,7 +861,7 @@ async def _thu_lai_mot_lan(goi):
 
 async def _ban_moi_nhom(
     context: ContextTypes.DEFAULT_TYPE, uid: int, nhom_goc: int, ten: str,
-    *, chi_moi_ra: bool = False,
+    *, chi_moi_ra: bool = False, chi_nhom: list[int] | None = None,
 ) -> tuple[list[int], list[int], list[int]]:
     """Đuổi một người khỏi TẤT CẢ nhóm đang quản lý, không chỉ nhóm họ vừa phá.
 
@@ -871,11 +872,15 @@ async def _ban_moi_nhom(
 
     nhom_goc = 0 nghĩa là đuổi ở mọi nhóm, không trừ nhóm nào. chi_moi_ra:
     ban rồi gỡ ngay (giống admin bấm "xoá" mà không cấm) - vào lại được.
+    chi_nhom: chỉ đuổi ở những nhóm này (admin tick chọn, xem kick_choice.py).
 
     Trả về (nhóm đã đuổi, nhóm được miễn, [(nhóm không đuổi được, lỗi)]).
     """
     db = _db(context)
     nhom = [g for g in await _managed_groups(context) if g != nhom_goc]
+    if chi_nhom is not None:
+        chon = set(chi_nhom)
+        nhom = [g for g in nhom if g in chon]
     xong: list[int] = []
     mien: list[int] = []
     loi: list[tuple[int, str]] = []
@@ -937,6 +942,10 @@ async def _xu_ly_xoa_tay(
     đó manual logs ghi rõ là CHƯA xoá ở nhóm khác và đưa sẵn lệnh /ban. Còn
     lệnh /ban là admin ra lệnh trực tiếp nên luôn chạy.
 
+    Xoá tay mà người đó còn đang ở nhóm khác thì hỏi trước xoá thêm ở nhóm
+    nào (kick_choice.py) - lúc đó hàm trả về rỗng, phần xoá và ghi log chạy
+    khi có người bấm hoặc hết giờ chờ.
+
     Trả về (nhóm đã xoá, nhóm được miễn, nhóm không xoá được).
     """
     db, cfg = _db(context), _cfg(context)
@@ -952,25 +961,57 @@ async def _xu_ly_xoa_tay(
         await db.forget_member(chat_id, uid)
         _theo_doi.quen(chat_id, uid)
 
-    ghi_chu = ""
-    if how != "command":
-        if not await control.get_flag(db, cfg, "ban_tay_moi_nhom"):
-            ghi_chu = f"Công tắc “{control.CONG_TAC['ban_tay_moi_nhom']}” đang TẮT"
-        elif (await control.is_paused(db))[0]:
-            ghi_chu = "Bot đang tạm ngưng"
-        elif await control.effective_action(db, cfg) == "report":
-            ghi_chu = "Bot đang ở chế độ thử (report)"
+    ghi_chu = "" if how == "command" else await _ly_do_khong_lan(context)
 
     xong: list[int] = []
     mien: list[int] = []
     loi: list[int] = []
     if not ghi_chu:
+        if how != "command" and await _xt_hoi(
+            context, chat_id=chat_id, chat_title=chat_title, uid=uid, name=name,
+            username=username, admin_id=admin_id, admin_name=admin_name, how=how,
+        ):
+            return [], [], []
         # Tin họ kịp gửi ở nhóm khác trong lúc đang đuổi: scan() chỉ xoá.
         _vua_ban[uid] = now
         xong, mien, loi = await _ban_moi_nhom(
             context, uid, 0 if how == "command" else chat_id, name or str(uid),
             chi_moi_ra=(how == "kick"),
         )
+
+    await _ghi_xoa_tay(
+        context, chat_id=chat_id, chat_title=chat_title, uid=uid, name=name,
+        username=username, admin_id=admin_id, admin_name=admin_name, how=how,
+        xong=xong, mien=mien, loi=loi, ghi_chu=ghi_chu,
+    )
+    return xong, mien, loi
+
+
+async def _ly_do_khong_lan(context: ContextTypes.DEFAULT_TYPE) -> str:
+    """Vì sao xoá tay lúc này KHÔNG được lan sang nhóm khác ("" = được lan)."""
+    db, cfg = _db(context), _cfg(context)
+    if not await control.get_flag(db, cfg, "ban_tay_moi_nhom"):
+        return f"Công tắc “{control.CONG_TAC['ban_tay_moi_nhom']}” đang TẮT"
+    if (await control.is_paused(db))[0]:
+        return "Bot đang tạm ngưng"
+    if await control.effective_action(db, cfg) == "report":
+        return "Bot đang ở chế độ thử (report)"
+    return ""
+
+
+async def _ghi_xoa_tay(
+    context: ContextTypes.DEFAULT_TYPE, *, chat_id: int, chat_title: str, uid: int,
+    name: str, username: str, admin_id: int, admin_name: str, how: str,
+    xong: list[int], mien: list[int], loi: list, ghi_chu: str = "",
+    giu: list[str] | None = None, chon_boi: str = "",
+    tin_hoi: list[tuple[int, int]] | None = None,
+) -> None:
+    """Ghi một lượt xoá tay: database + manual logs.
+
+    tin_hoi: tin bot đã hỏi xoá thêm ở đâu - sửa luôn tin đó thành kết quả.
+    Tin hỏi nằm sẵn trong kênh manual logs thì khỏi gửi thêm tin thứ hai.
+    """
+    db, cfg = _db(context), _cfg(context)
 
     async def ten_tho(gid: int) -> str:
         try:
@@ -987,17 +1028,269 @@ async def _xu_ly_xoa_tay(
         admin_name=admin_name, how=how, groups=tong,
     )
     log.info(
-        "Admin %s (%s) xoá tay %s (%s) ở %s [%s] -> bot xoá thêm ở %d nhóm%s.",
+        "Admin %s (%s) xoá tay %s (%s) ở %s [%s] -> bot xoá thêm ở %d nhóm%s%s.",
         admin_name, admin_id, name, uid, chat_title or chat_id or "chat riêng", how,
-        len(xong), f" ({ghi_chu})" if ghi_chu else "",
+        len(xong), f", giữ lại ở {len(giu)} nhóm" if giu else "",
+        f" ({ghi_chu})" if ghi_chu else "",
     )
-    await _send_log(context, log_channels.MANUAL, log_channels.manual_log_text(
+    chu = log_channels.manual_log_text(
         group=chat_title, group_id=chat_id, name=name, username=username, uid=uid,
         admin=admin_name, admin_id=admin_id, how=how,
         removed=len(xong), exempt=len(mien), failed=chi_tiet_loi,
         note=log_channels.not_propagated_note(ghi_chu, uid) if ghi_chu else "",
-    ))
-    return xong, mien, loi
+        kept=giu or (), chosen_by=chon_boi,
+    )
+    kenh = log_channels.channel_for(cfg, log_channels.MANUAL)
+    da_vao_kenh = False
+    for cid, mid in tin_hoi or ():
+        try:
+            await context.bot.edit_message_text(
+                chu, chat_id=cid, message_id=mid, parse_mode="HTML",
+                disable_web_page_preview=True, reply_markup=None,
+            )
+        except TelegramError as exc:
+            log.debug("Không sửa được tin hỏi xoá tay %s/%s: %s", cid, mid, exc)
+            continue
+        da_vao_kenh = da_vao_kenh or cid == kenh
+    if not da_vao_kenh:
+        await _send_log(context, log_channels.MANUAL, chu)
+
+
+# ---------------------------------------------------------------------------
+# Xoá tay: hỏi xoá thêm ở nhóm nào (xem kick_choice.py)
+# ---------------------------------------------------------------------------
+
+def _xt_cho(context) -> dict[str, kick_choice.Cho]:
+    """Các câu hỏi đang chờ, theo token. Bản trong DB để qua được khởi động lại."""
+    return context.application.bot_data.setdefault("xt", {})
+
+
+async def _xt_luu(context) -> None:
+    await _db(context).set_setting("xt:cho", kick_choice.ghi(_xt_cho(context)))
+
+
+async def _xt_nhom_con_o(
+    context: ContextTypes.DEFAULT_TYPE, uid: int, nhom_goc: int,
+) -> list[tuple[int, str]]:
+    """(id, tên) các nhóm khác mà người này còn đang ở và không được miễn.
+
+    Hỏi Telegram từng nhóm. Nhóm hỏi lỗi coi như không có ở đó - không hiện
+    nút; tick hết thì bot vẫn xoá phòng trước ở mọi nhóm như cũ.
+    """
+    nhom = [g for g in await _managed_groups(context) if g != nhom_goc]
+    gioi_han = asyncio.Semaphore(5)
+
+    async def xet(gid: int) -> tuple[int, str] | None:
+        async with gioi_han:
+            try:
+                m = await context.bot.get_chat_member(gid, uid)
+            except TelegramError:
+                return None
+            co_mat = m.status == ChatMemberStatus.MEMBER or (
+                m.status == ChatMemberStatus.RESTRICTED and getattr(m, "is_member", False)
+            )
+            if not co_mat or await _mien_ban(uid, gid, context):
+                return None
+            try:
+                ten = (await context.bot.get_chat(gid)).title or str(gid)
+            except TelegramError:
+                ten = str(gid)
+            return gid, ten
+
+    kq = await asyncio.gather(*(xet(g) for g in nhom))
+    return [x for x in kq if x is not None]
+
+
+async def _xt_hoi(
+    context: ContextTypes.DEFAULT_TYPE, *, chat_id: int, chat_title: str, uid: int,
+    name: str, username: str, admin_id: int, admin_name: str, how: str,
+) -> bool:
+    """Hỏi xoá thêm ở nhóm nào. True = đã hỏi (hoặc đang hỏi rồi), phần còn lại
+    để nút/hết giờ lo. False = không hỏi được, xoá ngay như cũ."""
+    db, cfg = _db(context), _cfg(context)
+    jq = context.job_queue
+    if jq is None or not await control.get_flag(db, cfg, "xoa_tay_hoi"):
+        return False
+    cho = _xt_cho(context)
+    if any(c.uid == uid for c in cho.values()):
+        return True
+    con_o = await _xt_nhom_con_o(context, uid, chat_id)
+    if not con_o or len(con_o) > kick_choice.TOI_DA_NHOM:
+        return False
+
+    token = secrets.token_hex(4)
+    while token in cho:
+        token = secrets.token_hex(4)
+    c = kick_choice.Cho(
+        token=token, chat_id=chat_id, chat_title=chat_title, uid=uid, name=name,
+        username=username, admin_id=admin_id, admin_name=admin_name, how=how,
+        nhom=con_o, chon={g for g, _ in con_o}, han=time.time() + kick_choice.CHO_GIAY,
+    )
+    # Hỏi chính người vừa xoá trước (nhắn riêng, cần họ đã bấm Start bot),
+    # không được thì hỏi trong kênh manual logs.
+    noi: list[int] = []
+    if admin_id not in log_channels.SYSTEM_ACCOUNTS:
+        noi.append(admin_id)
+    kenh = log_channels.channel_for(cfg, log_channels.MANUAL)
+    if kenh:
+        noi.append(kenh)
+    for cid in noi:
+        try:
+            m = await context.bot.send_message(
+                cid, kick_choice.cau_hoi(c), parse_mode="HTML",
+                reply_markup=kick_choice.ban_phim(c), disable_web_page_preview=True,
+            )
+        except TelegramError as exc:
+            log.debug("Không hỏi được xoá tay ở %s: %s", cid, exc)
+            continue
+        c.tin = [(cid, m.message_id)]
+        break
+    if not c.tin:
+        return False
+    cho[token] = c
+    jq.run_once(_xt_het_gio, kick_choice.CHO_GIAY, data=token, name=f"xt:{token}")
+    await _xt_luu(context)
+    log.info("Hỏi xoá tay %s (%s): còn ở %d nhóm khác, hỏi ở %s.",
+             name, uid, len(con_o), c.tin[0][0])
+    return True
+
+
+async def _xt_nap_lai(app: Application, db: Storage) -> None:
+    """Lúc khởi động: câu hỏi xoá tay còn chờ từ lần chạy trước thì hẹn giờ lại.
+    Quá hạn rồi thì làm theo các ô đang tick sau ít giây (chờ bộ hẹn giờ chạy)."""
+    cho = kick_choice.doc(await db.get_setting("xt:cho"))
+    app.bot_data["xt"] = cho
+    for token, c in cho.items():
+        app.job_queue.run_once(
+            _xt_het_gio, max(10.0, c.han - time.time()), data=token, name=f"xt:{token}"
+        )
+    if cho:
+        log.info("Còn %d câu hỏi xoá tay đang chờ từ lần chạy trước.", len(cho))
+
+
+def _xt_lay(context, token: str) -> kick_choice.Cho | None:
+    """Nhận một câu hỏi để làm: lấy ra khỏi danh sách chờ, bỏ hẹn giờ.
+
+    Không có await: hai người bấm cùng lúc, hay vừa bấm vừa hết giờ, thì chỉ
+    một bên lấy được - không xoá hai lần, không ghi log hai lần.
+    """
+    c = _xt_cho(context).pop(token, None)
+    if c is not None and context.job_queue:
+        for j in context.job_queue.get_jobs_by_name(f"xt:{token}"):
+            j.schedule_removal()
+    return c
+
+
+async def _xt_lam(
+    context: ContextTypes.DEFAULT_TYPE, c: kick_choice.Cho, *, boi: str = "",
+    khong_xoa: bool = False,
+) -> None:
+    """Làm theo lựa chọn của một câu hỏi đã nhận (_xt_lay) rồi ghi log.
+
+    boi rỗng = hết giờ, không ai bấm. Trong lúc chờ mà bot vừa bị tạm ngưng /
+    tắt công tắc / chuyển chế độ thử thì không tự xoá - ngưng là ngưng hẳn.
+    Có người bấm thì là lệnh trực tiếp (như /ban), vẫn làm.
+    """
+    await _xt_luu(context)
+
+    ghi_chu = "" if boi else await _ly_do_khong_lan(context)
+    con_o = c.con_o()
+    chon = [] if khong_xoa or ghi_chu else [g for g in con_o if g in c.chon]
+    ten = c.name or str(c.uid)
+    if chon and len(chon) == len(con_o):
+        # Tick hết = y như trước: xoá ở mọi nhóm, kể cả xoá phòng trước ở nhóm
+        # họ chưa vào.
+        _vua_ban[c.uid] = time.time()
+        xong, mien, loi = await _ban_moi_nhom(
+            context, c.uid, c.chat_id, ten, chi_moi_ra=(c.how == "kick"),
+        )
+    elif chon:
+        # Có nhóm giữ lại = khách, chỉ dọn bớt: mời ra (vào lại được), đúng
+        # những nhóm đã tick. Không đặt _vua_ban - đặt là scan() xoá luôn tin
+        # của họ ở nhóm được giữ lại.
+        xong, mien, loi = await _ban_moi_nhom(
+            context, c.uid, c.chat_id, ten, chi_moi_ra=True, chi_nhom=chon,
+        )
+    else:
+        xong, mien, loi = [], [], []
+    if ghi_chu:
+        giu, chon_boi = [], "hết giờ, không ai bấm"
+    else:
+        giu = [t for g, t in c.nhom if g not in chon]
+        if boi:
+            chon_boi = html.escape(boi) + (" — không xoá thêm" if khong_xoa else "")
+        else:
+            chon_boi = "hết giờ, không ai bấm — làm theo các ô đang tick"
+    await _ghi_xoa_tay(
+        context, chat_id=c.chat_id, chat_title=c.chat_title, uid=c.uid, name=c.name,
+        username=c.username, admin_id=c.admin_id, admin_name=c.admin_name, how=c.how,
+        xong=xong, mien=mien, loi=loi, ghi_chu=ghi_chu, giu=giu, chon_boi=chon_boi,
+        tin_hoi=c.tin,
+    )
+
+
+async def _xt_het_gio(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Hết giờ chờ: làm theo các ô đang tick. Vừa có người bấm tick (gia hạn)
+    thì hẹn lại đúng mốc mới."""
+    token = context.job.data
+    c = _xt_cho(context).get(token)
+    if c is None:
+        return
+    con = c.han - time.time()
+    if con > 1:
+        context.job_queue.run_once(_xt_het_gio, con, data=token, name=f"xt:{token}")
+        return
+    c = _xt_lay(context, token)
+    if c is not None:
+        await _xt_lam(context, c)
+
+
+async def on_xt_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Nút trên câu hỏi xoá tay: tick/bỏ tick một nhóm, xoá, không xoá thêm."""
+    q = update.callback_query
+    if q is None:
+        return
+    nut = kick_choice.doc_nut(q.data or "")
+    if nut is None:
+        await q.answer()
+        return
+    token, hanh, gid = nut
+    c = _xt_cho(context).get(token)
+    if c is None:
+        await q.answer("Câu hỏi này đã xong hoặc hết hạn.", show_alert=True)
+        with contextlib.suppress(TelegramError):
+            await q.edit_message_reply_markup(reply_markup=None)
+        return
+    cfg, db = _cfg(context), _db(context)
+    user = q.from_user
+    if not (
+        user.id == c.admin_id or user.id in cfg.owner_ids or await db.is_bot_admin(user.id)
+    ):
+        await q.answer("Chỉ người vừa xoá, owner hoặc bot admin mới bấm được.", show_alert=True)
+        return
+    ai = user.full_name or str(user.id)
+
+    if hanh == kick_choice.TICK:
+        if gid is None or not c.dao(gid):
+            await q.answer()
+            return
+        c.han = max(c.han, time.time() + kick_choice.GIA_HAN_GIAY)
+        await _xt_luu(context)
+        await q.answer("Sẽ xoá ở nhóm này" if gid in c.chon else "Giữ lại ở nhóm này")
+        with contextlib.suppress(TelegramError):
+            await q.edit_message_text(
+                kick_choice.cau_hoi(c), parse_mode="HTML",
+                reply_markup=kick_choice.ban_phim(c), disable_web_page_preview=True,
+            )
+        return
+
+    khong_xoa = hanh == kick_choice.THOI
+    c = _xt_lay(context, token)
+    if c is None:
+        await q.answer("Câu hỏi này vừa xong rồi.", show_alert=True)
+        return
+    await q.answer("Không xoá thêm" if khong_xoa else "Đang xoá…")
+    await _xt_lam(context, c, boi=ai, khong_xoa=khong_xoa)
 
 
 async def on_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5323,7 +5616,9 @@ _HELP_TEXT = """📖 <b>Hướng dẫn</b>
 /ban &lt;id | @user | reply&gt; — xoá người đó khỏi MỌI nhóm, ghi vào manual logs
 /manual_bans — admin đã tự tay xoá những ai
 Admin ban/xoá ai ngay trong Telegram thì bot cũng tự xoá người đó ở mọi nhóm
-(công tắc “Admin xoá tay là xoá ở mọi nhóm” trong ⚙️)
+(công tắc “Admin xoá tay là xoá ở mọi nhóm” trong ⚙️). Người đó còn ở nhóm khác
+thì bot nhắn riêng người vừa xoá danh sách các nhóm đó, tick sẵn hết: bỏ tick nhóm
+muốn giữ lại rồi bấm xoá. 5 phút không ai bấm thì xoá theo ô đang tick
 
 <b>Giờ mở / đóng nhóm</b>
 /schedule 11:00 23:00 — mỗi ngày mở 11:00, đóng 23:00. Trước giờ 10 phút bot nhắn
@@ -5797,6 +6092,7 @@ async def _post_init(app: Application) -> None:
         app.job_queue.run_repeating(_sao_luu, interval=86400, first=600)
         lich = await _doc_lich(db)
         _gio_len_lich(app.job_queue, lich)
+        await _xt_nap_lai(app, db)
         if lich.bat:
             log.info("Giờ mở/đóng nhóm: mở %s, đóng %s (giờ VN)",
                      group_hours.fmt(lich.mo), group_hours.fmt(lich.dong))
@@ -5921,6 +6217,7 @@ def build_application(cfg: Config) -> Application:
     # Admin xoá tay -> manual logs
     app.add_handler(CommandHandler("ban", cmd_ban))
     app.add_handler(CommandHandler("manual_bans", cmd_manual_bans))
+    app.add_handler(CallbackQueryHandler(on_xt_button, pattern=r"^xt:"))
     # Giờ mở / đóng nhóm
     app.add_handler(CommandHandler("close_group", cmd_close_group))
     app.add_handler(CommandHandler("open_group", cmd_open_group))

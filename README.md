@@ -440,6 +440,33 @@ manual logs: ai bị xoá (bấm tên là mở hồ sơ), ID, ở nhóm nào, ad
 - Lượt xoá tay **không** tính vào phanh tự động, `/last_bans` hay `/undo` — admin xoá
   10 người liền không làm bot tự phanh.
 
+### Chừa lại nhóm nào: bỏ tick
+
+Khách vào nhiều nhóm, admin chỉ muốn giữ lại ở một nhóm? Nếu người bị xoá **còn đang ở**
+nhóm khác, bot chưa xoá ngay mà hỏi trước, bằng danh sách đúng những nhóm đó, tick sẵn hết:
+
+```
+👮 Admin Tèo vừa xoá Khách Quen (ID 123456789) ở Nhóm A.
+Người này còn ở 2 nhóm khác. Nhóm nào muốn giữ lại thì bấm để bỏ tick:
+[✅ Nhóm B]
+[⬜ Nhóm C — giữ lại]
+[🔨 Xoá ở 1 nhóm đã tick] [✋ Không xoá thêm]
+```
+
+- **Tick hết rồi bấm xoá** = như cũ: xoá ở mọi nhóm, kể cả chặn trước ở nhóm họ chưa vào.
+- **Bỏ tick vài nhóm** = người này là khách, chỉ dọn bớt: nhóm còn tick bot chỉ **mời ra**
+  (vào lại được), nhóm bỏ tick giữ nguyên, nhóm họ chưa vào không đụng tới.
+- **✋ Không xoá thêm** = chỉ xoá ở nhóm admin vừa xoá.
+- **Không ai bấm sau 5 phút** = làm theo các ô đang tick (chưa đụng gì thì là xoá ở mọi
+  nhóm) — kẻ rải link vẫn bị dọn dù admin không cầm máy. Mỗi lần bấm tick được thêm 5 phút.
+
+Bot nhắn riêng **người vừa xoá** (cần họ đã bấm Start bot); chưa được thì hỏi trong kênh
+manual logs. Người vừa xoá, owner và bot admin bấm được. Xong thì tin hỏi đổi thành kết
+quả, manual logs ghi thêm dòng *Giữ lại ở: …* và ai đã chọn. Bot khởi động lại giữa chừng
+thì câu hỏi vẫn còn. Không còn ở nhóm nào khác thì không hỏi — xoá ngay như cũ. Lệnh `/ban`
+không hỏi. Không muốn hỏi: tắt công tắc *Xoá tay: hỏi trước, chọn nhóm giữ lại* trong
+⚙️, hoặc `XOA_TAY_HOI=false`.
+
 **Khi bot chưa xoá kịp** — công tắc *Admin xoá tay là xoá ở mọi nhóm* đang tắt, bot đang
 tạm ngưng, hoặc đang ở chế độ thử (`report`) — manual logs ghi rõ là **chưa** xoá ở nhóm
 khác và đưa sẵn lệnh để admin xoá:
@@ -565,6 +592,8 @@ Toàn bộ nằm trong `.env` (xem mô tả từng dòng trong `.env.example`). 
 - `DELETE_SERVICE_MESSAGES` — tin dịch vụ nào cần tự xoá (xem mục riêng ở trên).
 - `LOG_CHAT_ID` / `SOURCE_LOG_CHAT_ID` / `MANUAL_LOG_CHAT_ID` — ba kênh log (xem *Ba kênh log*).
 - `BAN_TAY_MOI_NHOM` — admin xoá tay ở một nhóm thì bot xoá ở mọi nhóm (mặc định bật).
+- `XOA_TAY_HOI` — người bị xoá tay còn ở nhóm khác thì hỏi trước, bỏ tick nhóm muốn giữ lại
+  (mặc định bật).
 - `LICH_TU_LAM` — giờ mở/đóng nhóm: đúng giờ mà không ai bấm thì tự làm (mặc định bật).
 
 Ai **không bao giờ** bị đụng tới: admin nhóm, `OWNER_IDS`, người được `/trust`,
@@ -632,6 +661,7 @@ antispam_bot/
   trunglap.py   chống ảnh/video đăng lại trong một nhóm
   tuhoc.py      học từ những lần admin gỡ ban
   log_channels.py  ba kênh log + nhận biết admin xoá tay
+  kick_choice.py   xoá tay: hỏi xoá thêm ở nhóm nào, bỏ tick nhóm giữ lại (không gọi Telegram)
   group_hours.py   giờ mở / đóng nhóm: bộ quyền, lịch, câu hỏi (không gọi Telegram)
   captcha.py    captcha khi vào nhóm (phần logic thuần)
   menu.py       dựng menu nút bấm từ dữ liệu (không gọi Telegram)
@@ -650,6 +680,7 @@ tests/
   test_captcha.py
   test_menu.py
   test_log_channels.py  ba kênh log, admin xoá tay, lệnh /ban
+  test_kick_choice.py   xoá tay: hỏi, bỏ tick nhóm giữ lại, hết giờ, bấm trùng, khởi động lại
   test_group_hours.py   giờ mở / đóng nhóm, câu hỏi kèm nút, chọn từng nhóm, /schedule
 ```
 
